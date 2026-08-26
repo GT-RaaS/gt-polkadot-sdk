@@ -149,7 +149,7 @@ substrate/client/consensus/deterministic-finality/
 ## 3. 总体架构
 
 ```mermaid
-flowchart LR
+flowchart TD
     T["Aura slot / view ticker"] --> C["SequentialAuthoringCoordinator"]
     FN["Client finality notification"] --> C
     VR["GRANDPA voter-ready"] --> C

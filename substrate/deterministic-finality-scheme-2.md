@@ -139,7 +139,16 @@ flowchart TD
     CL --> GV["GRANDPA Voter"]
     GV --> CL
     CL -. "FinalityNotification" .-> C
+
+    classDef reused fill:#DBEAFE,stroke:#2563EB,stroke-width:2px,color:#172554
+    classDef added fill:#FFEDD5,stroke:#EA580C,stroke-width:2px,color:#431407
+
+    class A,P,V,G,CL,GV reused
+    class C,B added
 ```
+
+- 蓝色：复用现有模块；
+- 橙色：新方案新增模块。
 
 ### `FinalityAwareAuraCoordinator`
 

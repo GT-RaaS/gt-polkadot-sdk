@@ -30,3 +30,8 @@ Client.apply_finality
 - aura + GRANDPA finality notification
 
 ### 区块生产
+
+### GRANDPA
+- voting rules: 原voting rules会主动落后 best block，可能造成死锁。
+- LongestChain替代
+- 

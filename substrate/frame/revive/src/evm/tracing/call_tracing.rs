@@ -81,8 +81,8 @@ impl Tracing for CallTracer {
 		gas_limit: u64,
 	) {
 		// Increment parent's child call count.
-		if let Some(&index) = self.current_stack.last() &&
-			let Some(trace) = self.traces.get_mut(index)
+		if let Some(&index) = self.current_stack.last()
+			&& let Some(trace) = self.traces.get_mut(index)
 		{
 			trace.child_call_count += 1;
 		}

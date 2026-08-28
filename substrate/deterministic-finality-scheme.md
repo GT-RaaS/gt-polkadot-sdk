@@ -127,7 +127,7 @@ GRANDPA 已经提供：
 建议新增 crate：
 
 ```text
-substrate/client/consensus/deterministic-finality/
+substrate/client/consensus/sdf/
 ├── src/lib.rs
 ├── src/coordinator.rs
 ├── src/block_import.rs
@@ -563,9 +563,9 @@ quorum BFT 无法同时保证任意网络分区下的安全和活性；发生 qu
 | [`aura/src/import_queue.rs`](client/consensus/aura/src/import_queue.rs) | 复用 `AuraVerifier`；在其后增加 finalized-parent import wrapper |
 | [`aura/src/lib.rs`](client/consensus/aura/src/lib.rs) | 不直接使用连续 `start_aura`；抽取 proposer 构建能力给新 coordinator |
 | [`slots/src/lib.rs`](client/consensus/slots/src/lib.rs) | 复用 slot ticker；不复用固定以 best chain 为 parent 的 `SimpleSlotWorker::on_slot` |
-| 新 `deterministic-finality/coordinator.rs` | finalized/slot 双事件驱动和 proposer 调度 |
-| 新 `deterministic-finality/block_import.rs` | parent gate、candidate aux、fork choice、失败回滚 |
-| 新 `deterministic-finality/select_chain.rs` | `(view, hash)` 确定性候选选择 |
+| 新 `sdf/coordinator.rs` | finalized/slot 双事件驱动和 proposer 调度 |
+| 新 `sdf/block_import.rs` | parent gate、candidate aux、fork choice、失败回滚 |
+| 新 `sdf/select_chain.rs` | `(view, hash)` 确定性候选选择 |
 | [`grandpa/src/environment.rs`](client/consensus/grandpa/src/environment.rs) | 继续通过 `SelectChain` 获取 candidate；必要时增加 voter-ready 通知 |
 | [`grandpa/src/lib.rs`](client/consensus/grandpa/src/lib.rs) | `VoterWork::rebuild_voter` 成功后发布 set-ready |
 | 节点 `service.rs` | 组装 AuraVerifier → 新 import wrapper → GrandpaBlockImport → Client；启动 coordinator 和 voter |

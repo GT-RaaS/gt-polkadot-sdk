@@ -10,6 +10,7 @@ use std::{marker::PhantomData, ops::Add, sync::Arc};
 use codec::{Codec, Decode, Encode};
 use parking_lot::{Mutex, RwLock};
 use sc_client_api::{backend::AuxStore, OnFinalityAction, PreCommitActions};
+use sc_consensus_aura::standalone::PreDigestLookupError;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One};
 
 const CANDIDATE_STATE_KEY: &[u8] = b"sdf/candidates/v1";
@@ -26,8 +27,6 @@ pub struct Candidate<Block: BlockT> {
 	pub view: u64,
 	/// Full block hash, including the Aura seal.
 	pub hash: Block::Hash,
-	/// Optional encoded author identity, for diagnostics and equivocation reporting.
-	pub author: Option<Vec<u8>>,
 }
 
 impl<Block: BlockT> Candidate<Block> {
@@ -49,48 +48,50 @@ impl<Block: BlockT> CandidateSnapshot<Block> {
 	}
 }
 
-/// Extract protocol metadata from a consensus-verified candidate header.
-pub trait CandidateDataProvider<Block: BlockT>: Clone + Send + Sync + 'static {
-	/// Return `(view, encoded author)` for a candidate.
-	fn candidate_data(&self, header: &Block::Header) -> Result<(u64, Option<Vec<u8>>), String>;
+/// Extract the proposal view from a consensus-verified candidate header.
+pub trait CandidateViewProvider<Block: BlockT>: Clone + Send + Sync + 'static {
+	/// Error returned while extracting a candidate view.
+	type Error: std::fmt::Debug;
+	/// Return the proposal view for a candidate.
+	fn candidate_view(&self, header: &Block::Header) -> Result<u64, Self::Error>;
 }
 
 /// Candidate metadata provider for Aura headers.
 ///
 /// Aura signature and expected-author checks remain the responsibility of `AuraVerifier`; this
 /// provider extracts the already-verified slot used for deterministic ranking.
-pub struct AuraCandidateDataProvider<Signature>(PhantomData<Signature>);
+pub struct AuraCandidateViewProvider<Signature>(PhantomData<Signature>);
 
-impl<Signature> Copy for AuraCandidateDataProvider<Signature> {}
+impl<Signature> Copy for AuraCandidateViewProvider<Signature> {}
 
-impl<Signature> Clone for AuraCandidateDataProvider<Signature> {
+impl<Signature> Clone for AuraCandidateViewProvider<Signature> {
 	fn clone(&self) -> Self {
 		*self
 	}
 }
 
-impl<Signature> Default for AuraCandidateDataProvider<Signature> {
+impl<Signature> Default for AuraCandidateViewProvider<Signature> {
 	fn default() -> Self {
 		Self::new()
 	}
 }
 
-impl<Signature> AuraCandidateDataProvider<Signature> {
-	/// Create an Aura candidate metadata provider.
+impl<Signature> AuraCandidateViewProvider<Signature> {
+	/// Create an Aura candidate view provider.
 	pub fn new() -> Self {
 		Self(PhantomData)
 	}
 }
 
-impl<Block, Signature> CandidateDataProvider<Block> for AuraCandidateDataProvider<Signature>
+impl<Block, Signature> CandidateViewProvider<Block> for AuraCandidateViewProvider<Signature>
 where
 	Block: BlockT,
 	Signature: Codec + Send + Sync + 'static,
 {
-	fn candidate_data(&self, header: &Block::Header) -> Result<(u64, Option<Vec<u8>>), String> {
-		let slot = sc_consensus_aura::find_pre_digest::<Block, Signature>(header)
-			.map_err(|e| e.to_string())?;
-		Ok((*slot, None))
+	type Error = PreDigestLookupError;
+
+	fn candidate_view(&self, header: &Block::Header) -> Result<u64, Self::Error> {
+		sc_consensus_aura::find_pre_digest::<Block, Signature>(header).map(Into::into)
 	}
 }
 
@@ -164,7 +165,7 @@ impl<Block: BlockT> CandidateStore<Block> {
 	where
 		Chain: sp_blockchain::Backend<Block>,
 		Client: AuxStore,
-		Provider: CandidateDataProvider<Block>,
+		Provider: CandidateViewProvider<Block>,
 		NumberFor<Block>: Add<Output = NumberFor<Block>> + One,
 	{
 		let info = chain.info();
@@ -175,9 +176,9 @@ impl<Block: BlockT> CandidateStore<Block> {
 			if *header.number() != next_number || *header.parent_hash() != info.finalized_hash {
 				continue;
 			}
-			let (view, author) = provider.candidate_data(&header).map_err(|error| {
+			let view = provider.candidate_view(&header).map_err(|e| {
 				sp_blockchain::Error::Backend(format!(
-					"Failed to rebuild SDF candidate {hash:?}: {error}",
+					"failed to rebuild SDF candidate {hash:?}: {e:?}",
 				))
 			})?;
 			candidates.push(Candidate {
@@ -185,7 +186,6 @@ impl<Block: BlockT> CandidateStore<Block> {
 				number: next_number,
 				view,
 				hash,
-				author,
 			});
 		}
 
@@ -331,7 +331,7 @@ where
 
 		let encoded = proposal_hash.encode();
 		let insert = (&key[..], &encoded[..]);
-		self.client.insert_aux([&insert], std::iter::empty::<&&[u8]>())?;
+		self.client.insert_aux([&insert], [])?;
 		Ok(ProposalLockOutcome::Locked)
 	}
 }
@@ -373,7 +373,7 @@ mod tests {
 	}
 
 	fn candidate(parent: H256, hash: H256, view: u64) -> Candidate<Block> {
-		Candidate { parent_hash: parent, number: 1, view, hash, author: None }
+		Candidate { parent_hash: parent, number: 1, view, hash }
 	}
 
 	#[test]

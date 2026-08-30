@@ -26,7 +26,7 @@ mod select_chain;
 
 pub use block_import::{FinalizedParentBlockImport, FinalizedParentImportError};
 pub use candidate_store::{
-	AuraCandidateDataProvider, Candidate, CandidateDataProvider, CandidateStore, ProposalLockError,
+	AuraCandidateViewProvider, Candidate, CandidateStore, CandidateViewProvider, ProposalLockError,
 	ProposalLockOutcome, ProposalLockStore,
 };
 pub use coordinator::AuthoringCoordinator;

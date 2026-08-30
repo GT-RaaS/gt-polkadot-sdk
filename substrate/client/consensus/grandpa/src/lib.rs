@@ -522,6 +522,11 @@ impl<Block: BlockT, C, SC> LinkHalf<Block, C, SC> {
 	pub fn justification_stream(&self) -> GrandpaJustificationStream<Block> {
 		self.justification_stream.clone()
 	}
+
+	/// Get the shared readiness state of the background voter.
+	pub fn voter_ready(&self) -> SharedVoterReady<Block> {
+		self.voter_ready.clone()
+	}
 }
 
 /// Provider for the Grandpa authority set configured on the genesis block.

@@ -13,11 +13,11 @@ use sc_consensus::{
 	BlockCheckParams, BlockImport, BlockImportParams, ForkChoiceStrategy, ImportResult,
 };
 use sp_blockchain::HeaderBackend;
-use sp_consensus::BlockOrigin;
+use sp_consensus::{BlockOrigin, Error as ConsensusError};
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One, Zero};
 
 use crate::{
-	candidate_store::candidate_auxiliary, Candidate, CandidateDataProvider, CandidateStore,
+	candidate_store::candidate_auxiliary, Candidate, CandidateStore, CandidateViewProvider,
 };
 
 /// Error produced by [`FinalizedParentBlockImport`].
@@ -47,6 +47,36 @@ pub enum FinalizedParentImportError<Block: BlockT, Inner> {
 	/// The client stopped delivering finality notifications while an import was deferred.
 	#[error("finality notification stream closed while waiting for parent {0:?}")]
 	FinalityStreamClosed(Block::Hash),
+}
+
+impl<Block, Inner> From<FinalizedParentImportError<Block, Inner>> for ConsensusError
+where
+	Block: BlockT,
+	Inner: Into<ConsensusError>,
+{
+	fn from(error: FinalizedParentImportError<Block, Inner>) -> Self {
+		match error {
+			FinalizedParentImportError::Inner(error) => error.into(),
+			FinalizedParentImportError::Blockchain(error) => {
+				ConsensusError::ChainLookup(error.to_string())
+			},
+			FinalizedParentImportError::InvalidCandidate(error) => {
+				ConsensusError::ClientImport(format!("invalid SDF candidate: {error}"))
+			},
+			FinalizedParentImportError::StaleLocalProposal {
+				hash,
+				number,
+				parent_hash,
+			} => ConsensusError::ClientImport(format!(
+				"refusing local proposal {hash:?} at #{number:?}: parent {parent_hash:?} is not the current finalized head"
+			)),
+			FinalizedParentImportError::FinalityStreamClosed(parent_hash) => {
+				ConsensusError::ClientImport(format!(
+					"finality notification stream closed while waiting for parent {parent_hash:?}"
+				))
+			},
+		}
+	}
 }
 
 enum LiveImportState {
@@ -148,7 +178,8 @@ where
 	Block: BlockT,
 	Client: HeaderBackend<Block> + BlockchainEvents<Block> + Send + Sync,
 	Inner: BlockImport<Block> + Send + Sync,
-	Provider: CandidateDataProvider<Block>,
+	Inner::Error: Into<ConsensusError>,
+	Provider: CandidateViewProvider<Block>,
 	NumberFor<Block>: Copy
 		+ Ord
 		+ One
@@ -156,13 +187,13 @@ where
 		+ Add<Output = NumberFor<Block>>
 		+ std::ops::Sub<Output = NumberFor<Block>>,
 {
-	type Error = FinalizedParentImportError<Block, Inner::Error>;
+	type Error = ConsensusError;
 
 	async fn check_block(
 		&self,
 		block: BlockCheckParams<Block>,
 	) -> Result<ImportResult, Self::Error> {
-		self.inner.check_block(block).await.map_err(FinalizedParentImportError::Inner)
+		self.inner.check_block(block).await.map_err(Into::into)
 	}
 
 	async fn import_block(
@@ -175,7 +206,7 @@ where
 		) || block.with_state()
 			|| block.finalized
 		{
-			return self.inner.import_block(block).await.map_err(FinalizedParentImportError::Inner);
+			return self.inner.import_block(block).await.map_err(Into::into);
 		}
 
 		let hash = block.post_hash();
@@ -185,53 +216,53 @@ where
 
 		loop {
 			let (state, _parent_number) =
-				live_import_state::<Block, _>(self.client.as_ref(), number, parent_hash)?;
+				live_import_state::<Block, _>(self.client.as_ref(), number, parent_hash)
+					.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
 
 			if matches!(state, LiveImportState::WaitForParent) {
-				finality_notifications
-					.next()
-					.await
-					.ok_or(FinalizedParentImportError::FinalityStreamClosed(parent_hash))?;
+				finality_notifications.next().await.ok_or(FinalizedParentImportError::<
+					Block,
+					Inner::Error,
+				>::FinalityStreamClosed(
+					parent_hash
+				))?;
 				continue;
 			}
 
 			let _guard = self.candidates.import_lock.lock().await;
 			let (state, parent_number) =
-				live_import_state::<Block, _>(&*self.client, number, parent_hash)?;
+				live_import_state::<Block, _>(&*self.client, number, parent_hash)
+					.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
 
 			match state {
 				LiveImportState::WaitForParent => continue,
 				LiveImportState::Stale => {
 					if block.origin == BlockOrigin::Own {
-						return Err(FinalizedParentImportError::StaleLocalProposal {
-							hash,
-							number,
-							parent_hash,
-						});
+						return Err(
+							FinalizedParentImportError::<Block, Inner::Error>::StaleLocalProposal {
+								hash,
+								number,
+								parent_hash,
+							}
+							.into(),
+						);
 					}
 					block.fork_choice = Some(ForkChoiceStrategy::Custom(false));
-					return self
-						.inner
-						.import_block(block)
-						.await
-						.map_err(FinalizedParentImportError::Inner);
+					return self.inner.import_block(block).await.map_err(Into::into);
 				},
 				LiveImportState::DirectChild => {
-					let (view, author) = self
-						.provider
-						.candidate_data(&block.header)
-						.map_err(FinalizedParentImportError::InvalidCandidate)?;
-					let candidate = Candidate { parent_hash, number, view, hash, author };
+					let view = self.provider.candidate_view(&block.header).map_err(|error| {
+						FinalizedParentImportError::<Block, Inner::Error>::InvalidCandidate(
+							format!("{error:?}"),
+						)
+					})?;
+					let candidate = Candidate { parent_hash, number, view, hash };
 					let (encoded, preferred, next) =
 						self.candidates.prepare_insert(parent_number, candidate);
 					block.auxiliary.push(candidate_auxiliary(encoded));
 					block.fork_choice = Some(ForkChoiceStrategy::Custom(preferred));
 
-					let result = self
-						.inner
-						.import_block(block)
-						.await
-						.map_err(FinalizedParentImportError::Inner)?;
+					let result = self.inner.import_block(block).await.map_err(Into::into)?;
 					if matches!(result, ImportResult::Imported(_)) {
 						// A concurrent finality action may already have advanced the head. Never publish an
 						// obsolete snapshot back into memory in that case.
@@ -259,9 +290,11 @@ mod tests {
 	#[derive(Clone)]
 	struct FixedProvider;
 
-	impl CandidateDataProvider<Block> for FixedProvider {
-		fn candidate_data(&self, _header: &Header) -> Result<(u64, Option<Vec<u8>>), String> {
-			Ok((5, None))
+	impl CandidateViewProvider<Block> for FixedProvider {
+		type Error = ();
+
+		fn candidate_view(&self, _header: &Header) -> Result<u64, ()> {
+			Ok(5)
 		}
 	}
 

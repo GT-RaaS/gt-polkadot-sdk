@@ -16,7 +16,7 @@ use sp_consensus::{Error as ConsensusError, Proposal};
 use sp_consensus_slots::Slot;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT};
 
-use crate::{CandidateDataProvider, CandidateStore, ProposalLockStore};
+use crate::{CandidateStore, CandidateViewProvider, ProposalLockStore};
 
 /// An Aura worker wrapper that coordinates proposal creation with GRANDPA finality.
 ///
@@ -104,7 +104,7 @@ where
 	Block: BlockT,
 	Client: HeaderBackend<Block> + sc_client_api::backend::AuxStore + Send + Sync + 'static,
 	Worker: SimpleSlotWorker<Block> + Send + Sync,
-	Provider: CandidateDataProvider<Block>,
+	Provider: CandidateViewProvider<Block>,
 {
 	type BlockImport = Worker::BlockImport;
 	type SyncOracle = Worker::SyncOracle;
@@ -167,18 +167,13 @@ where
 					.client
 					.header(parent_hash)
 					.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
-					.ok_or_else(|| {
-						ConsensusError::ChainLookup(format!(
-							"missing proposal parent {parent_hash:?}"
-						))
-					})?,
+					.ok_or(ConsensusError::ChainLookup(format!(
+						"missing proposal parent {parent_hash:?}"
+					)))
 			)
-			.ok_or_else(|| {
-				ConsensusError::ClientImport(
-					"finalized head changed or GRANDPA voter is not ready; discarding proposal"
-						.into(),
-				)
-			})?;
+			.ok_or(ConsensusError::ClientImport(
+				"finalized head changed or GRANDPA voter is not ready; discarding proposal".into(),
+			))?;
 
 		if self.candidates.has_candidate(parent_hash) {
 			return Err(ConsensusError::ClientImport(
@@ -186,8 +181,10 @@ where
 			));
 		}
 
-		let (view, _) =
-			self.provider.candidate_data(&header).map_err(ConsensusError::ClientImport)?;
+		let view = self
+			.provider
+			.candidate_view(&header)
+			.map_err(|error| ConsensusError::ClientImport(format!("{error:?}")))?;
 		self.proposal_locks
 			.check_and_lock(set_id, parent_hash, view, *header_hash)
 			.map_err(|error| ConsensusError::ClientImport(error.to_string()))?;

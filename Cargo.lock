@@ -24472,6 +24472,8 @@ dependencies = [
  "sc-consensus",
  "sc-consensus-aura",
  "sc-consensus-grandpa",
+ "sc-consensus-sdf",
+ "sc-consensus-slots",
  "sc-executor 0.50.0",
  "sc-network 0.58.0",
  "sc-offchain",

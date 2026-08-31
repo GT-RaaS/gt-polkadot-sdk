@@ -9,7 +9,6 @@ use sc_consensus_sdf::{
 	AuthoringCoordinator, CandidateStore, DeterministicCandidateSelectChain,
 	FinalizedHeadSelectChain, FinalizedParentBlockImport, ProposalLockStore,
 };
-use sc_consensus_slots::SimpleSlotWorkerToSlotWorker;
 use sc_service::{error::Error as ServiceError, Configuration, TaskManager, WarpSyncConfig};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
@@ -119,7 +118,7 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 				let cidp_client = cidp_client.clone();
 				async move {
 					let slot_duration = sc_consensus_aura::standalone::slot_duration_at(
-						&*cidp_client,
+						cidp_client.as_ref(),
 						parent_hash,
 					)?;
 					let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
@@ -273,8 +272,6 @@ pub fn new_full<
 		);
 
 		let slot_duration = sc_consensus_aura::slot_duration(client.as_ref())?;
-		let authoring_duration = slot_duration.as_duration();
-		let minimum_slot_duration = authoring_duration;
 		let candidates = block_import.candidates().clone();
 		let proposal_locks = Arc::new(ProposalLockStore::new(client.clone()));
 		let aura_worker = sc_consensus_aura::build_aura_worker::<AuraPair, _, _, _, _, _, _, _, _>(
@@ -304,7 +301,7 @@ pub fn new_full<
 		let aura = start_adaptive_slot_worker(AdaptiveSlotParams::new(
 			client.clone(),
 			select_chain,
-			SimpleSlotWorkerToSlotWorker(coordinator),
+			coordinator,
 			sync_service.clone(),
 			transaction_pool.clone(),
 			move |_, ()| async move {
@@ -316,15 +313,16 @@ pub fn new_full<
 					);
 				Ok::<_, Box<dyn std::error::Error + Send + Sync>>((slot, timestamp))
 			},
-			minimum_slot_duration,
-			authoring_duration,
+			slot_duration.as_duration(),
 		));
 
 		// the AURA authoring task is considered essential, i.e. if it
 		// fails we take down the service with it.
-		task_manager
-			.spawn_essential_handle()
-			.spawn_blocking("sdf-authoring", Some("block-authoring"), aura);
+		task_manager.spawn_essential_handle().spawn_blocking(
+			"sdf-authoring",
+			Some("block-authoring"),
+			aura,
+		);
 	}
 
 	if enable_grandpa {
@@ -334,7 +332,7 @@ pub fn new_full<
 
 		let grandpa_config = sc_consensus_grandpa::Config {
 			// FIXME #1578 make this available through chainspec
-			gossip_duration: Duration::from_millis(333),
+			gossip_duration: Duration::from_millis(10),
 			justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
 			name: Some(name),
 			observer_enabled: false,

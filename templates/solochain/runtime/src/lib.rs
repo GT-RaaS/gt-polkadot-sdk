@@ -77,19 +77,19 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 };
 
 mod block_times {
-	/// Empty blocks are produced after this delay. Ready transactions may trigger a block earlier.
-	pub const MILLI_SECS_PER_BLOCK: u64 = 6000;
+	// /// Empty blocks are produced after this delay. Ready transactions may trigger a block earlier.
+	// pub const MILLI_SECS_PER_BLOCK: u64 = 6000;
 
 	/// Aura keeps this wall-clock duration for author selection. Multiple sequential blocks may use
 	/// the same Aura slot; the node also uses this value as the empty-block delay.
-	pub const SLOT_DURATION: u64 = MILLI_SECS_PER_BLOCK;
+	pub const SLOT_DURATION: u64 = 1000;
 }
 pub use block_times::*;
 
-// Time is measured by number of blocks.
-pub const MINUTES: BlockNumber = 60_000 / (MILLI_SECS_PER_BLOCK as BlockNumber);
-pub const HOURS: BlockNumber = MINUTES * 60;
-pub const DAYS: BlockNumber = HOURS * 24;
+// // Time is measured by number of blocks.
+// pub const MINUTES: BlockNumber = 60_000 / (MILLI_SECS_PER_BLOCK as BlockNumber);
+// pub const HOURS: BlockNumber = MINUTES * 60;
+// pub const DAYS: BlockNumber = HOURS * 24;
 
 pub const BLOCK_HASH_COUNT: BlockNumber = 2400;
 

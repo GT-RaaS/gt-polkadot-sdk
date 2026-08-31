@@ -13,10 +13,6 @@ use sp_runtime::traits::{Block as BlockT, NumberFor};
 
 use crate::CandidateStore;
 
-fn lookup_error(message: impl Into<String>) -> ConsensusError {
-	ConsensusError::ChainLookup(message.into())
-}
-
 /// A select chain that exposes only the current finalized head to block authors.
 pub struct FinalizedHeadSelectChain<Block: BlockT, Client> {
 	client: Arc<Client>,
@@ -98,7 +94,7 @@ where
 			if self
 				.client
 				.header(candidate.hash)
-				.map_err(|error| lookup_error(error.to_string()))?
+				.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
 				.is_some()
 			{
 				return Ok((candidate.hash, candidate.number));
@@ -111,12 +107,16 @@ where
 		let number = self
 			.client
 			.number(hash)
-			.map_err(|error| lookup_error(error.to_string()))?
-			.ok_or_else(|| lookup_error(format!("unknown GRANDPA base {hash:?}")))?;
-		let canonical =
-			self.client.hash(number).map_err(|error| lookup_error(error.to_string()))?;
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
+			.ok_or(ConsensusError::ChainLookup(format!("unknown GRANDPA base {hash:?}")))?;
+		let canonical = self
+			.client
+			.hash(number)
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?;
 		if canonical != Some(hash) {
-			return Err(lookup_error(format!("GRANDPA base {hash:?} is not canonical")));
+			return Err(ConsensusError::ChainLookup(format!(
+				"GRANDPA base {hash:?} is not canonical"
+			)));
 		}
 		Ok(number)
 	}
@@ -136,8 +136,8 @@ where
 		let hash = self.preferred_or_finalized()?.0;
 		self.client
 			.header(hash)
-			.map_err(|error| lookup_error(error.to_string()))?
-			.ok_or_else(|| lookup_error(format!("missing selected header {hash:?}")))
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
+			.ok_or(ConsensusError::ChainLookup(format!("missing selected header {hash:?}")))
 	}
 
 	async fn finality_target(
@@ -153,7 +153,7 @@ where
 
 		let base_number = self.canonical_number(base_hash)?;
 		if base_number > info.finalized_number {
-			return Err(lookup_error(format!(
+			return Err(ConsensusError::ChainLookup(format!(
 				"GRANDPA base {base_hash:?} is neither finalized nor the preferred candidate"
 			)));
 		}
@@ -174,7 +174,9 @@ where
 			std::cmp::max(base_number, std::cmp::min(info.finalized_number, max_number));
 		self.client
 			.hash(target_number)
-			.map_err(|error| lookup_error(error.to_string()))?
-			.ok_or_else(|| lookup_error(format!("missing canonical block #{target_number:?}")))
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
+			.ok_or(ConsensusError::ChainLookup(format!(
+				"missing canonical block #{target_number:?}"
+			)))
 	}
 }

@@ -20,7 +20,7 @@ use crate::{CandidateStore, CandidateViewProvider, ProposalLockStore};
 
 /// An Aura worker wrapper that coordinates proposal creation with GRANDPA finality.
 ///
-/// Supply this worker to `SimpleSlotWorkerToSlotWorker`, together with a
+/// Supply this worker directly to [`crate::start_adaptive_slot_worker`], together with a
 /// [`crate::FinalizedHeadSelectChain`]. It delegates Aura claiming, proposal construction and
 /// sealing to the wrapped worker while adding three gates:
 ///
@@ -169,7 +169,7 @@ where
 					.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
 					.ok_or(ConsensusError::ChainLookup(format!(
 						"missing proposal parent {parent_hash:?}"
-					)))?
+					)))?,
 			)
 			.ok_or(ConsensusError::ClientImport(
 				"finalized head changed or GRANDPA voter is not ready; discarding proposal".into(),

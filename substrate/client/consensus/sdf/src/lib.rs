@@ -19,13 +19,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod adaptive_slot;
 mod block_import;
 mod candidate_store;
 mod coordinator;
 mod select_chain;
+mod slot_worker;
 
-pub use adaptive_slot::{start_adaptive_slot_worker, AdaptiveSlotParams};
 pub use block_import::{FinalizedParentBlockImport, FinalizedParentImportError};
 pub use candidate_store::{
 	AuraCandidateViewProvider, Candidate, CandidateStore, CandidateViewProvider, ProposalLockError,
@@ -33,6 +32,7 @@ pub use candidate_store::{
 };
 pub use coordinator::AuthoringCoordinator;
 pub use select_chain::{DeterministicCandidateSelectChain, FinalizedHeadSelectChain};
+pub use slot_worker::{start_adaptive_slot_worker, AdaptiveSlotParams};
 
 use sc_consensus_grandpa::{VotingRule, VotingRulesBuilder};
 use sp_blockchain::HeaderBackend;

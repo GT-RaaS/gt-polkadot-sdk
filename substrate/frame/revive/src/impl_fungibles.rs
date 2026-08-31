@@ -77,8 +77,8 @@ impl<T: Config> fungibles::Inspect<<T as frame_system::Config>::AccountId> for P
 			data,
 			&ExecConfig::new_substrate_tx(),
 		);
-		if let Ok(return_value) = result &&
-			let Ok(eu256) = EU256::abi_decode_validate(&return_value.data)
+		if let Ok(return_value) = result
+			&& let Ok(eu256) = EU256::abi_decode_validate(&return_value.data)
 		{
 			eu256.to::<u128>()
 		} else {
@@ -113,8 +113,8 @@ impl<T: Config> fungibles::Inspect<<T as frame_system::Config>::AccountId> for P
 			data,
 			&ExecConfig::new_substrate_tx(),
 		);
-		if let Ok(return_value) = result &&
-			let Ok(eu256) = EU256::abi_decode_validate(&return_value.data)
+		if let Ok(return_value) = result
+			&& let Ok(eu256) = EU256::abi_decode_validate(&return_value.data)
 		{
 			eu256.to::<u128>()
 		} else {

@@ -1813,10 +1813,10 @@ fn lazy_removal_does_not_use_all_weight() {
 		let base_weight = <<Test as Config>::WeightInfo as WeightInfo>::deletion_queue_batch();
 		// `vals.len()` trie keys + 1 `NativeDepositOf` row that the native fallback created
 		// when ALICE instantiated the contract without any PGAS.
-		let expected = base_weight +
-			weight_per_entry +
-			weight_per_native_key +
-			weight_per_key.mul(vals.len() as _);
+		let expected = base_weight
+			+ weight_per_entry
+			+ weight_per_native_key
+			+ weight_per_key.mul(vals.len() as _);
 		assert_eq!(meter.consumed(), expected);
 
 		// All the keys are removed

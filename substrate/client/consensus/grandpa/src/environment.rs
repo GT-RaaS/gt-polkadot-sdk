@@ -58,7 +58,7 @@ use crate::{
 	until_imported::UntilVoteTargetImported,
 	voting_rule::VotingRule as VotingRuleT,
 	ClientForGrandpa, CommandOrError, Commit, Config, Error, NewAuthoritySet, Precommit, Prevote,
-	PrimaryPropose, SignedMessage, VoterCommand, LOG_TARGET,
+	PrimaryPropose, SharedVoterReady, SignedMessage, VoterCommand, LOG_TARGET,
 };
 
 type HistoricalVotes<Block> = finality_grandpa::HistoricalVotes<
@@ -277,8 +277,8 @@ impl<Header: HeaderT> HasVoted<Header> {
 	pub fn propose(&self) -> Option<&PrimaryPropose<Header>> {
 		match self {
 			HasVoted::Yes(_, Vote::Propose(propose)) => Some(propose),
-			HasVoted::Yes(_, Vote::Prevote(propose, _)) |
-			HasVoted::Yes(_, Vote::Precommit(propose, _, _)) => propose.as_ref(),
+			HasVoted::Yes(_, Vote::Prevote(propose, _))
+			| HasVoted::Yes(_, Vote::Precommit(propose, _, _)) => propose.as_ref(),
 			_ => None,
 		}
 	}
@@ -286,8 +286,8 @@ impl<Header: HeaderT> HasVoted<Header> {
 	/// Returns the prevote we should vote with (if any.)
 	pub fn prevote(&self) -> Option<&Prevote<Header>> {
 		match self {
-			HasVoted::Yes(_, Vote::Prevote(_, prevote)) |
-			HasVoted::Yes(_, Vote::Precommit(_, prevote, _)) => Some(prevote),
+			HasVoted::Yes(_, Vote::Prevote(_, prevote))
+			| HasVoted::Yes(_, Vote::Precommit(_, prevote, _)) => Some(prevote),
 			_ => None,
 		}
 	}
@@ -442,6 +442,7 @@ pub(crate) struct Environment<
 	pub(crate) voting_rule: VR,
 	pub(crate) metrics: Option<Metrics>,
 	pub(crate) justification_sender: Option<GrandpaJustificationSender<Block>>,
+	pub(crate) voter_ready: SharedVoterReady<Block>,
 	pub(crate) telemetry: Option<TelemetryHandle>,
 	pub(crate) offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
 	pub(crate) _phantom: PhantomData<Backend>,
@@ -1107,6 +1108,7 @@ where
 			(round, commit.clone()).into(),
 			false,
 			self.justification_sender.as_ref(),
+			Some(&self.voter_ready),
 			self.telemetry.clone(),
 		);
 
@@ -1261,10 +1263,10 @@ where
 
 	let is_descendent_of = is_descendent_of(&*client, None);
 
-	if target_header.number() > best_header.number() ||
-		target_header.number() == best_header.number() &&
-			target_header.hash() != best_header.hash() ||
-		!is_descendent_of(&target_header.hash(), &best_header.hash())?
+	if target_header.number() > best_header.number()
+		|| target_header.number() == best_header.number()
+			&& target_header.hash() != best_header.hash()
+		|| !is_descendent_of(&target_header.hash(), &best_header.hash())?
 	{
 		debug!(
 			target: LOG_TARGET,
@@ -1374,6 +1376,7 @@ pub(crate) fn finalize_block<BE, Block, Client>(
 	justification_or_commit: JustificationOrCommit<Block>,
 	initial_sync: bool,
 	justification_sender: Option<&GrandpaJustificationSender<Block>>,
+	voter_ready: Option<&SharedVoterReady<Block>>,
 	telemetry: Option<TelemetryHandle>,
 ) -> Result<(), CommandOrError<Block::Hash, NumberFor<Block>>>
 where
@@ -1403,6 +1406,7 @@ where
 
 	// FIXME #1483: clone only when changed
 	let old_authority_set = authority_set.clone();
+	let old_voter_ready = voter_ready.and_then(SharedVoterReady::state);
 
 	let update_res: Result<_, Error> = client.lock_import_and_run(|import_op| {
 		let status = authority_set
@@ -1414,6 +1418,12 @@ where
 				None,
 			)
 			.map_err(|e| Error::Safety(e.to_string()))?;
+
+		if status.new_set_block.is_some() {
+			if let Some(voter_ready) = voter_ready {
+				voter_ready.clear();
+			}
+		}
 
 		// send a justification notification if a sender exists and in case of error log it.
 		fn notify_justification<Block: BlockT>(
@@ -1551,6 +1561,9 @@ where
 		Ok(None) => Ok(()),
 		Err(e) => {
 			*authority_set = old_authority_set;
+			if let Some(voter_ready) = voter_ready {
+				voter_ready.replace(old_voter_ready);
+			}
 
 			Err(CommandOrError::Error(e))
 		},

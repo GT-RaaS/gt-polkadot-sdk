@@ -283,8 +283,8 @@ impl Protocol {
 				// wasting precious time.
 				let available_bandwidth = 7 * MIN_BANDWIDTH_BYTES / 10;
 				let size = u64::saturating_sub(
-					ATTESTED_CANDIDATE_TIMEOUT.as_millis() as u64 * available_bandwidth /
-						(1000 * ATTESTED_CANDIDATE_RESPONSE_SIZE),
+					ATTESTED_CANDIDATE_TIMEOUT.as_millis() as u64 * available_bandwidth
+						/ (1000 * ATTESTED_CANDIDATE_RESPONSE_SIZE),
 					MAX_PARALLEL_ATTESTED_CANDIDATE_REQUESTS as u64,
 				);
 				debug_assert!(

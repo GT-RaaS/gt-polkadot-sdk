@@ -19,11 +19,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod adaptive_slot;
 mod block_import;
 mod candidate_store;
 mod coordinator;
 mod select_chain;
 
+pub use adaptive_slot::{start_adaptive_slot_worker, AdaptiveSlotParams};
 pub use block_import::{FinalizedParentBlockImport, FinalizedParentImportError};
 pub use candidate_store::{
 	AuraCandidateViewProvider, Candidate, CandidateStore, CandidateViewProvider, ProposalLockError,

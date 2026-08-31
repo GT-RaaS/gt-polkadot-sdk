@@ -169,7 +169,7 @@ where
 					.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
 					.ok_or(ConsensusError::ChainLookup(format!(
 						"missing proposal parent {parent_hash:?}"
-					)))
+					)))?
 			)
 			.ok_or(ConsensusError::ClientImport(
 				"finalized head changed or GRANDPA voter is not ready; discarding proposal".into(),

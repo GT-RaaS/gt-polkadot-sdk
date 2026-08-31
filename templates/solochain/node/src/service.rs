@@ -5,9 +5,9 @@ use sc_client_api::{Backend, BlockBackend};
 use sc_consensus_aura::{BuildAuraWorkerParams, ImportQueueParams, SlotProportion};
 use sc_consensus_grandpa::{GrandpaPruningFilter, SharedVoterState};
 use sc_consensus_sdf::{
-	AuraCandidateViewProvider, AuthoringCoordinator, CandidateStore,
-	DeterministicCandidateSelectChain, FinalizedHeadSelectChain, FinalizedParentBlockImport,
-	ProposalLockStore,
+	start_adaptive_slot_worker, AdaptiveSlotParams, AuraCandidateViewProvider,
+	AuthoringCoordinator, CandidateStore, DeterministicCandidateSelectChain,
+	FinalizedHeadSelectChain, FinalizedParentBlockImport, ProposalLockStore,
 };
 use sc_consensus_slots::SimpleSlotWorkerToSlotWorker;
 use sc_service::{error::Error as ServiceError, Configuration, TaskManager, WarpSyncConfig};
@@ -123,19 +123,17 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 						parent_hash,
 					)?;
 					let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
-
 					let slot =
 						sp_consensus_aura::inherents::InherentDataProvider::from_timestamp_and_slot_duration(
 							*timestamp,
 							slot_duration,
 						);
-
 					Ok((slot, timestamp))
 				}
 			},
 			spawner: &task_manager.spawn_essential_handle(),
 			registry: config.prometheus_registry(),
-			check_for_equivocation: Default::default(),
+			check_for_equivocation: sc_consensus_aura::CheckForEquivocation::No,
 			telemetry: telemetry.as_ref().map(|x| x.handle()),
 			compatibility_mode: Default::default(),
 		})?;
@@ -275,6 +273,8 @@ pub fn new_full<
 		);
 
 		let slot_duration = sc_consensus_aura::slot_duration(client.as_ref())?;
+		let authoring_duration = slot_duration.as_duration();
+		let minimum_slot_duration = authoring_duration;
 		let candidates = block_import.candidates().clone();
 		let proposal_locks = Arc::new(ProposalLockStore::new(client.clone()));
 		let aura_worker = sc_consensus_aura::build_aura_worker::<AuraPair, _, _, _, _, _, _, _, _>(
@@ -294,36 +294,37 @@ pub fn new_full<
 			},
 		);
 		let coordinator = AuthoringCoordinator::new(
-			client,
+			client.clone(),
 			aura_worker,
 			candidates,
 			proposal_locks,
 			voter_ready,
 			CandidateProvider::new(),
 		);
-		let aura = sc_consensus_slots::start_slot_worker::<Block, _, _, _, _>(
-			slot_duration,
+		let aura = start_adaptive_slot_worker(AdaptiveSlotParams::new(
+			client.clone(),
 			select_chain,
 			SimpleSlotWorkerToSlotWorker(coordinator),
 			sync_service.clone(),
+			transaction_pool.clone(),
 			move |_, ()| async move {
 				let timestamp = sp_timestamp::InherentDataProvider::from_system_time();
-
 				let slot =
 					sp_consensus_aura::inherents::InherentDataProvider::from_timestamp_and_slot_duration(
 						*timestamp,
 						slot_duration,
 					);
-
-				Ok((slot, timestamp))
+				Ok::<_, Box<dyn std::error::Error + Send + Sync>>((slot, timestamp))
 			},
-		);
+			minimum_slot_duration,
+			authoring_duration,
+		));
 
 		// the AURA authoring task is considered essential, i.e. if it
 		// fails we take down the service with it.
 		task_manager
 			.spawn_essential_handle()
-			.spawn_blocking("aura", Some("block-authoring"), aura);
+			.spawn_blocking("sdf-authoring", Some("block-authoring"), aura);
 	}
 
 	if enable_grandpa {

@@ -7,17 +7,17 @@
 
 use std::{ops::Add, sync::Arc};
 
-use futures::StreamExt;
-use sc_client_api::{BlockchainEvents, PreCommitActions};
+use sc_client_api::PreCommitActions;
 use sc_consensus::{
 	BlockCheckParams, BlockImport, BlockImportParams, ForkChoiceStrategy, ImportResult,
 };
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{BlockOrigin, Error as ConsensusError};
-use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One, Zero};
+use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One};
 
 use crate::{
-	candidate_store::candidate_auxiliary, Candidate, CandidateStore, CandidateViewProvider,
+	candidate_store::preferred_candidate_auxiliary, digests::find_pre_digest, Candidate,
+	CandidateStore,
 };
 
 /// Error produced by [`FinalizedParentBlockImport`].
@@ -44,9 +44,16 @@ pub enum FinalizedParentImportError<Block: BlockT, Inner> {
 		/// Proposal parent.
 		parent_hash: Block::Hash,
 	},
-	/// The client stopped delivering finality notifications while an import was deferred.
-	#[error("finality notification stream closed while waiting for parent {0:?}")]
-	FinalityStreamClosed(Block::Hash),
+	/// A live block arrived before its parent was locally finalized.
+	#[error(
+		"refusing live candidate {hash:?}: parent {parent_hash:?} is not yet the finalized head"
+	)]
+	UnfinalizedParent {
+		/// Candidate block hash.
+		hash: Block::Hash,
+		/// Candidate parent hash.
+		parent_hash: Block::Hash,
+	},
 }
 
 impl<Block, Inner> From<FinalizedParentImportError<Block, Inner>> for ConsensusError
@@ -70,9 +77,9 @@ where
 			} => ConsensusError::ClientImport(format!(
 				"refusing local proposal {hash:?} at #{number:?}: parent {parent_hash:?} is not the current finalized head"
 			)),
-			FinalizedParentImportError::FinalityStreamClosed(parent_hash) => {
+			FinalizedParentImportError::UnfinalizedParent { hash, parent_hash } => {
 				ConsensusError::ClientImport(format!(
-					"finality notification stream closed while waiting for parent {parent_hash:?}"
+					"refusing live candidate {hash:?}: parent {parent_hash:?} is not yet the finalized head"
 				))
 			},
 		}
@@ -87,29 +94,26 @@ enum LiveImportState {
 
 /// A block importer that limits live imports to direct children of the finalized head.
 ///
-/// Blocks whose parent is imported but not locally finalized wait for a finality notification.
-/// Historical initial-sync, warp-sync, gap-sync and state imports bypass this policy.
-pub struct FinalizedParentBlockImport<Block: BlockT, Client, Inner, Provider> {
+/// A live block whose parent is imported but not locally finalized is rejected without blocking the
+/// serial import queue; peers may retry it after finality advances. Historical initial-sync,
+/// warp-sync, gap-sync and state imports bypass this policy. A sync block that is already a direct
+/// child of the current finalized head is still registered as the active candidate so the scheduler
+/// and GRANDPA can resume correctly when sync reaches the live tip.
+pub struct FinalizedParentBlockImport<Block: BlockT, Client, Inner> {
 	client: Arc<Client>,
 	inner: Inner,
 	candidates: CandidateStore<Block>,
-	provider: Provider,
 }
 
-impl<Block, Client, Inner, Provider> FinalizedParentBlockImport<Block, Client, Inner, Provider>
+impl<Block, Client, Inner> FinalizedParentBlockImport<Block, Client, Inner>
 where
 	Block: BlockT,
 	Client: PreCommitActions<Block>,
 {
 	/// Construct a finalized-parent import wrapper.
-	pub fn new(
-		client: Arc<Client>,
-		inner: Inner,
-		candidates: CandidateStore<Block>,
-		provider: Provider,
-	) -> Self {
+	pub fn new(client: Arc<Client>, inner: Inner, candidates: CandidateStore<Block>) -> Self {
 		candidates.register_finality_cleanup(&*client);
-		Self { client, inner, candidates, provider }
+		Self { client, inner, candidates }
 	}
 
 	/// Access the persistent candidate store shared with authoring and GRANDPA selection.
@@ -123,19 +127,16 @@ where
 	}
 }
 
-impl<Block, Client, Inner, Provider> Clone
-	for FinalizedParentBlockImport<Block, Client, Inner, Provider>
+impl<Block, Client, Inner> Clone for FinalizedParentBlockImport<Block, Client, Inner>
 where
 	Block: BlockT,
 	Inner: Clone,
-	Provider: Clone,
 {
 	fn clone(&self) -> Self {
 		Self {
 			client: self.client.clone(),
 			inner: self.inner.clone(),
 			candidates: self.candidates.clone(),
-			provider: self.provider.clone(),
 		}
 	}
 }
@@ -144,7 +145,7 @@ fn live_import_state<Block, Client>(
 	client: &Client,
 	number: NumberFor<Block>,
 	parent_hash: Block::Hash,
-) -> Result<(LiveImportState, NumberFor<Block>), sp_blockchain::Error>
+) -> Result<LiveImportState, sp_blockchain::Error>
 where
 	Block: BlockT,
 	Client: HeaderBackend<Block>,
@@ -159,33 +160,26 @@ where
 		// finalized_number    next_number
 		//                          number
 		//                      (direct child)
-		Ok((LiveImportState::DirectChild, info.finalized_number))
+		Ok(LiveImportState::DirectChild)
 	} else if number > next_number {
 		//       100      <-       101      <-       102     <-    103
 		//        |                 |                 |             |
 		// finalized_number    next_number       parent_number    number
 		//                     (wait for parent)
-		Ok((LiveImportState::WaitForParent, info.finalized_number))
+		Ok(LiveImportState::WaitForParent)
 	} else {
-		Ok((LiveImportState::Stale, info.finalized_number))
+		Ok(LiveImportState::Stale)
 	}
 }
 
 #[async_trait::async_trait]
-impl<Block, Client, Inner, Provider> BlockImport<Block>
-	for FinalizedParentBlockImport<Block, Client, Inner, Provider>
+impl<Block, Client, Inner> BlockImport<Block> for FinalizedParentBlockImport<Block, Client, Inner>
 where
 	Block: BlockT,
-	Client: HeaderBackend<Block> + BlockchainEvents<Block> + Send + Sync,
+	Client: HeaderBackend<Block> + Send + Sync,
 	Inner: BlockImport<Block> + Send + Sync,
 	Inner::Error: Into<ConsensusError>,
-	Provider: CandidateViewProvider<Block>,
-	NumberFor<Block>: Copy
-		+ Ord
-		+ One
-		+ Zero
-		+ Add<Output = NumberFor<Block>>
-		+ std::ops::Sub<Output = NumberFor<Block>>,
+	NumberFor<Block>: Copy + Ord + One + Add<Output = NumberFor<Block>>,
 {
 	type Error = ConsensusError;
 
@@ -200,79 +194,82 @@ where
 		&self,
 		mut block: BlockImportParams<Block>,
 	) -> Result<ImportResult, Self::Error> {
-		if matches!(
-			block.origin,
-			BlockOrigin::NetworkInitialSync | BlockOrigin::WarpSync | BlockOrigin::GapSync
-		) || block.with_state()
-			|| block.finalized
-		{
+		if block.with_state() || block.finalized {
 			return self.inner.import_block(block).await.map_err(Into::into);
 		}
 
 		let hash = block.post_hash();
 		let number = *block.header.number();
 		let parent_hash = *block.header.parent_hash();
-		let mut finality_notifications = self.client.finality_notification_stream();
-
-		loop {
-			let (state, _parent_number) =
-				live_import_state::<Block, _>(self.client.as_ref(), number, parent_hash)
-					.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
-
-			if matches!(state, LiveImportState::WaitForParent) {
-				finality_notifications.next().await.ok_or(FinalizedParentImportError::<
-					Block,
-					Inner::Error,
-				>::FinalityStreamClosed(
-					parent_hash
-				))?;
-				continue;
+		let historical_origin = matches!(
+			block.origin,
+			BlockOrigin::NetworkInitialSync | BlockOrigin::WarpSync | BlockOrigin::GapSync
+		);
+		if historical_origin {
+			let state = live_import_state::<Block, _>(self.client.as_ref(), number, parent_hash)
+				.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
+			if !matches!(state, LiveImportState::DirectChild) {
+				return self.inner.import_block(block).await.map_err(Into::into);
 			}
+		}
 
-			let _guard = self.candidates.import_lock.lock().await;
-			let (state, parent_number) =
-				live_import_state::<Block, _>(&*self.client, number, parent_hash)
-					.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
+		let state = live_import_state::<Block, _>(self.client.as_ref(), number, parent_hash)
+			.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
+		if matches!(state, LiveImportState::WaitForParent) {
+			return Err(FinalizedParentImportError::<Block, Inner::Error>::UnfinalizedParent {
+				hash,
+				parent_hash,
+			}
+			.into());
+		}
 
-			match state {
-				LiveImportState::WaitForParent => continue,
-				LiveImportState::Stale => {
-					if block.origin == BlockOrigin::Own {
-						return Err(
-							FinalizedParentImportError::<Block, Inner::Error>::StaleLocalProposal {
-								hash,
-								number,
-								parent_hash,
-							}
-							.into(),
-						);
-					}
-					block.fork_choice = Some(ForkChoiceStrategy::Custom(false));
-					return self.inner.import_block(block).await.map_err(Into::into);
-				},
-				LiveImportState::DirectChild => {
-					let view = self.provider.candidate_view(&block.header).map_err(|error| {
-						FinalizedParentImportError::<Block, Inner::Error>::InvalidCandidate(
-							format!("{error:?}"),
-						)
-					})?;
-					let candidate = Candidate { parent_hash, number, view, hash };
-					let (encoded, preferred, next) =
-						self.candidates.prepare_insert(parent_number, candidate);
-					block.auxiliary.push(candidate_auxiliary(encoded));
-					block.fork_choice = Some(ForkChoiceStrategy::Custom(preferred));
+		let _guard = self.candidates.import_lock.lock().await;
+		let state = live_import_state::<Block, _>(&*self.client, number, parent_hash)
+			.map_err(FinalizedParentImportError::<Block, Inner::Error>::Blockchain)?;
 
-					let result = self.inner.import_block(block).await.map_err(Into::into)?;
-					if matches!(result, ImportResult::Imported(_)) {
-						// A concurrent finality action may already have advanced the head. Never publish an
-						// obsolete snapshot back into memory in that case.
-						if self.client.info().finalized_hash == parent_hash {
-							self.candidates.commit(next);
+		match state {
+			LiveImportState::WaitForParent => {
+				return Err(FinalizedParentImportError::<Block, Inner::Error>::UnfinalizedParent {
+					hash,
+					parent_hash,
+				}
+				.into())
+			},
+			LiveImportState::Stale => {
+				if block.origin == BlockOrigin::Own {
+					return Err(
+						FinalizedParentImportError::<Block, Inner::Error>::StaleLocalProposal {
+							hash,
+							number,
+							parent_hash,
 						}
+						.into(),
+					);
+				}
+				block.fork_choice = Some(ForkChoiceStrategy::Custom(false));
+				return self.inner.import_block(block).await.map_err(Into::into);
+			},
+			LiveImportState::DirectChild => {
+				let view = find_pre_digest::<Block>(&block.header).map_err(|error| {
+					FinalizedParentImportError::<Block, Inner::Error>::InvalidCandidate(format!(
+						"{error:?}"
+					))
+				})?;
+				let candidate = Candidate { parent_hash, number, view, hash };
+				let (encoded, preferred, next) = self.candidates.prepare_insert(candidate);
+				block.auxiliary.push(preferred_candidate_auxiliary(encoded));
+				block.fork_choice = Some(ForkChoiceStrategy::Custom(preferred));
+
+				let result = self.inner.import_block(block).await.map_err(Into::into)?;
+				if matches!(result, ImportResult::Imported(_)) {
+					// A concurrent finality action may already have advanced the head. Never publish an
+					// obsolete snapshot back into memory in that case.
+					if self.client.info().finalized_hash == parent_hash {
+						self.candidates.commit(next);
 					}
-					return Ok(result);
-				},
-			}
+				}
+				Ok(result)
+			},
 		}
 	}
 }
@@ -282,21 +279,11 @@ mod tests {
 	use super::*;
 	use parking_lot::Mutex;
 	use sc_consensus::ImportedAux;
+	use sp_runtime::generic::Digest;
 	use substrate_test_runtime_client::{
 		runtime::{Block, Header},
 		DefaultTestClientBuilderExt, TestClient, TestClientBuilder, TestClientBuilderExt,
 	};
-
-	#[derive(Clone)]
-	struct FixedProvider;
-
-	impl CandidateViewProvider<Block> for FixedProvider {
-		type Error = ();
-
-		fn candidate_view(&self, _header: &Header) -> Result<u64, ()> {
-			Ok(5)
-		}
-	}
 
 	#[derive(Clone)]
 	struct RecordingImport {
@@ -330,7 +317,13 @@ mod tests {
 
 	fn child_of_finalized(client: &TestClient) -> Header {
 		let parent = client.info().finalized_hash;
-		Header::new(1, Default::default(), Default::default(), parent, Default::default())
+		Header::new(
+			1,
+			Default::default(),
+			Default::default(),
+			parent,
+			Digest { logs: vec![crate::pre_digest(5)] },
+		)
 	}
 
 	#[test]
@@ -339,8 +332,7 @@ mod tests {
 		let store = CandidateStore::<Block>::empty();
 		let observed = Arc::new(Mutex::new(None));
 		let inner = RecordingImport { result_is_imported: true, observed: observed.clone() };
-		let importer =
-			FinalizedParentBlockImport::new(client.clone(), inner, store.clone(), FixedProvider);
+		let importer = FinalizedParentBlockImport::new(client.clone(), inner, store.clone());
 		let header = child_of_finalized(&client);
 		let hash = header.hash();
 
@@ -363,8 +355,7 @@ mod tests {
 		let store = CandidateStore::<Block>::empty();
 		let inner =
 			RecordingImport { result_is_imported: false, observed: Arc::new(Mutex::new(None)) };
-		let importer =
-			FinalizedParentBlockImport::new(client.clone(), inner, store.clone(), FixedProvider);
+		let importer = FinalizedParentBlockImport::new(client.clone(), inner, store.clone());
 
 		let result = futures::executor::block_on(importer.import_block(BlockImportParams::new(
 			BlockOrigin::NetworkBroadcast,
@@ -374,5 +365,49 @@ mod tests {
 
 		assert_eq!(result, ImportResult::AlreadyInChain);
 		assert!(!store.has_candidate(client.info().finalized_hash));
+	}
+
+	#[test]
+	fn initial_sync_tip_is_registered_as_a_candidate() {
+		let client = Arc::new(TestClientBuilder::new().build());
+		let store = CandidateStore::<Block>::empty();
+		let inner =
+			RecordingImport { result_is_imported: true, observed: Arc::new(Mutex::new(None)) };
+		let importer = FinalizedParentBlockImport::new(client.clone(), inner, store.clone());
+		let header = child_of_finalized(&client);
+		let hash = header.hash();
+
+		futures::executor::block_on(
+			importer.import_block(BlockImportParams::new(BlockOrigin::NetworkInitialSync, header)),
+		)
+		.unwrap();
+
+		assert_eq!(
+			store.preferred(client.info().finalized_hash).map(|candidate| candidate.hash),
+			Some(hash),
+		);
+	}
+
+	#[test]
+	fn live_grandchild_is_rejected_without_calling_inner_import() {
+		let client = Arc::new(TestClientBuilder::new().build());
+		let observed = Arc::new(Mutex::new(None));
+		let inner = RecordingImport { result_is_imported: true, observed: observed.clone() };
+		let importer = FinalizedParentBlockImport::new(client, inner, CandidateStore::empty());
+		let header = Header::new(
+			2,
+			Default::default(),
+			Default::default(),
+			Default::default(),
+			Default::default(),
+		);
+
+		let error = futures::executor::block_on(
+			importer.import_block(BlockImportParams::new(BlockOrigin::NetworkBroadcast, header)),
+		)
+		.unwrap_err();
+
+		assert!(error.to_string().contains("is not yet the finalized head"));
+		assert!(observed.lock().is_none());
 	}
 }

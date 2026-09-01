@@ -3,36 +3,43 @@
 // Copyright (C) GTLab
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Glue for a sequential Aura + GRANDPA finality scheme.
+//! Sequential deterministic finality with view-based authoring and GRANDPA finality.
 //!
 //! The components in this crate enforce an unfinalized depth of one:
 //!
 //! - authors build only on the current finalized head;
-//! - live import waits for a block's parent to become finalized;
-//! - siblings are ranked by `(Aura slot, block hash)`;
+//! - live import accepts candidates only when their parent is the current finalized head;
+//! - siblings are ranked by `(SDF view, block hash)`;
 //! - GRANDPA votes directly for the preferred sibling; and
-//! - an authority cannot sign two local proposals for one `(set, parent, slot)`.
+//! - an authority cannot sign two local proposals for one `(set, parent, view)`.
 //!
-//! Historical initial, warp and gap sync imports bypass the live gate. The Aura header verifier and
-//! GRANDPA's voter, networking, quorum and justification machinery are intentionally reused.
+//! Historical initial, warp and gap sync imports bypass the live gate. Aura authority identities
+//! and GRANDPA's voter, networking, quorum and justification machinery are intentionally reused;
+//! SDF owns scheduling, header digests, leader selection and seal verification.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod block_import;
 mod candidate_store;
-mod coordinator;
+mod digests;
+mod import_queue;
 mod select_chain;
-mod slot_worker;
+mod view_worker;
+mod worker;
 
 pub use block_import::{FinalizedParentBlockImport, FinalizedParentImportError};
 pub use candidate_store::{
-	AuraCandidateViewProvider, Candidate, CandidateStore, CandidateViewProvider, ProposalLockError,
-	ProposalLockOutcome, ProposalLockStore,
+	Candidate, CandidateStore, ProposalLockError, ProposalLockOutcome, ProposalLockStore,
 };
-pub use coordinator::AuthoringCoordinator;
+pub use digests::{
+	check_header_view_and_seal, claim_view, find_pre_digest, pre_digest, seal, view_author,
+	PreDigestLookupError, SealVerificationError, View, SDF_ENGINE_ID,
+};
+pub use import_queue::{import_queue, ImportQueueParams, SdfVerifier};
 pub use select_chain::{DeterministicCandidateSelectChain, FinalizedHeadSelectChain};
-pub use slot_worker::{start_adaptive_slot_worker, AdaptiveSlotParams};
+pub use view_worker::{start_view_worker, ViewInfo, ViewWorkerParams, Worker, WorkerOutcome};
+pub use worker::{build_sdf_worker, BuildSdfWorkerParams, CandidateRebuilder, SdfWorker};
 
 use sc_consensus_grandpa::{VotingRule, VotingRulesBuilder};
 use sp_blockchain::HeaderBackend;

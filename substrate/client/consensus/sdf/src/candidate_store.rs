@@ -7,13 +7,14 @@
 
 use std::{marker::PhantomData, ops::Add, sync::Arc};
 
-use codec::{Codec, Decode, Encode};
+use codec::{Decode, Encode};
 use parking_lot::{Mutex, RwLock};
 use sc_client_api::{backend::AuxStore, OnFinalityAction, PreCommitActions};
-use sc_consensus_aura::standalone::PreDigestLookupError;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One};
 
-const CANDIDATE_STATE_KEY: &[u8] = b"sdf/candidates/v1";
+use crate::digests::find_pre_digest;
+
+const PREFERRED_CANDIDATE_KEY: &[u8] = b"sdf/preferred-candidate/v1";
 const PROPOSAL_LOCK_PREFIX: &[u8] = b"sdf/proposal-lock/v1/";
 
 /// A verified direct child of a finalized block.
@@ -23,9 +24,9 @@ pub struct Candidate<Block: BlockT> {
 	pub parent_hash: Block::Hash,
 	/// Candidate block number.
 	pub number: NumberFor<Block>,
-	/// Aura slot, used as the proposal view.
+	/// SDF proposal view.
 	pub view: u64,
-	/// Full block hash, including the Aura seal.
+	/// Full block hash, including the SDF seal.
 	pub hash: Block::Hash,
 }
 
@@ -35,73 +36,14 @@ impl<Block: BlockT> Candidate<Block> {
 	}
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-pub(crate) struct CandidateSnapshot<Block: BlockT> {
-	parent_hash: Block::Hash,
-	parent_number: NumberFor<Block>,
-	candidates: Vec<Candidate<Block>>,
-}
-
-impl<Block: BlockT> CandidateSnapshot<Block> {
-	fn preferred(&self) -> Option<&Candidate<Block>> {
-		self.candidates.iter().min_by_key(|candidate| candidate.rank())
-	}
-}
-
-/// Extract the proposal view from a consensus-verified candidate header.
-pub trait CandidateViewProvider<Block: BlockT>: Clone + Send + Sync + 'static {
-	/// Error returned while extracting a candidate view.
-	type Error: std::fmt::Debug;
-	/// Return the proposal view for a candidate.
-	fn candidate_view(&self, header: &Block::Header) -> Result<u64, Self::Error>;
-}
-
-/// Candidate metadata provider for Aura headers.
+/// Persistent preferred candidate for the one currently unfinalized height.
 ///
-/// Aura signature and expected-author checks remain the responsibility of `AuraVerifier`; this
-/// provider extracts the already-verified slot used for deterministic ranking.
-pub struct AuraCandidateViewProvider<Signature>(PhantomData<Signature>);
-
-impl<Signature> Copy for AuraCandidateViewProvider<Signature> {}
-
-impl<Signature> Clone for AuraCandidateViewProvider<Signature> {
-	fn clone(&self) -> Self {
-		*self
-	}
-}
-
-impl<Signature> Default for AuraCandidateViewProvider<Signature> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl<Signature> AuraCandidateViewProvider<Signature> {
-	/// Create an Aura candidate view provider.
-	pub fn new() -> Self {
-		Self(PhantomData)
-	}
-}
-
-impl<Block, Signature> CandidateViewProvider<Block> for AuraCandidateViewProvider<Signature>
-where
-	Block: BlockT,
-	Signature: Codec + Send + Sync + 'static,
-{
-	type Error = PreDigestLookupError;
-
-	fn candidate_view(&self, header: &Block::Header) -> Result<u64, Self::Error> {
-		sc_consensus_aura::find_pre_digest::<Block, Signature>(header).map(Into::into)
-	}
-}
-
-/// Persistent candidates for the one currently unfinalized height.
-///
-/// The complete snapshot is attached to the same auxiliary transaction as block import. The
-/// in-memory value is published only after the inner importer reports `Imported`.
+/// Only the running minimum by `(view, hash)` is retained. It is attached to the same auxiliary
+/// transaction as block import and published in memory only after the inner importer reports
+/// `Imported`.
 #[derive(Clone)]
 pub struct CandidateStore<Block: BlockT> {
-	state: Arc<RwLock<Option<CandidateSnapshot<Block>>>>,
+	state: Arc<RwLock<Option<Candidate<Block>>>>,
 	pub(crate) import_lock: Arc<futures::lock::Mutex<()>>,
 }
 
@@ -109,11 +51,11 @@ impl<Block: BlockT> CandidateStore<Block> {
 	/// Load candidate state from the client's auxiliary database.
 	pub fn load(client: &impl AuxStore) -> sp_blockchain::Result<Self> {
 		let state = client
-			.get_aux(CANDIDATE_STATE_KEY)?
+			.get_aux(PREFERRED_CANDIDATE_KEY)?
 			.map(|encoded| {
-				CandidateSnapshot::<Block>::decode(&mut &encoded[..]).map_err(|error| {
+				Candidate::<Block>::decode(&mut &encoded[..]).map_err(|error| {
 					sp_blockchain::Error::Backend(format!(
-						"Failed to decode SDF candidates: {error}",
+						"Failed to decode the preferred SDF candidate: {error}",
 					))
 				})
 			})
@@ -127,23 +69,13 @@ impl<Block: BlockT> CandidateStore<Block> {
 		Self { state: Arc::new(RwLock::new(None)), import_lock: Default::default() }
 	}
 
-	/// Return all candidates known for `parent_hash`.
-	pub fn candidates(&self, parent_hash: Block::Hash) -> Vec<Candidate<Block>> {
-		self.state
-			.read()
-			.as_ref()
-			.filter(|state| state.parent_hash == parent_hash)
-			.map(|state| state.candidates.clone())
-			.unwrap_or_default()
-	}
-
 	/// Return the preferred candidate for `parent_hash`.
 	pub fn preferred(&self, parent_hash: Block::Hash) -> Option<Candidate<Block>> {
 		self.state
 			.read()
 			.as_ref()
-			.filter(|state| state.parent_hash == parent_hash)
-			.and_then(|state| state.preferred().cloned())
+			.filter(|candidate| candidate.parent_hash == parent_hash)
+			.cloned()
 	}
 
 	/// Return whether any candidate is known for `parent_hash`.
@@ -151,58 +83,50 @@ impl<Block: BlockT> CandidateStore<Block> {
 		self.preferred(parent_hash).is_some()
 	}
 
-	/// Rebuild candidates from all direct children of the current finalized head.
+	/// Rebuild the preferred candidate from all direct children of the finalized head.
 	///
-	/// Call this after initial, warp or gap sync has stopped and before authoring is enabled. Those
-	/// historical import modes intentionally bypass the live finalized-parent gate, so their last
-	/// unfinalized height must be reconstructed from the backend rather than import-time state.
-	pub fn rebuild_from_chain<Chain, Client, Provider>(
+	/// Call this before scheduling each finalized parent. Initial, warp and gap sync intentionally
+	/// bypass the live finalized-parent gate, so the next unfinalized height may need to be recovered
+	/// from the backend rather than import-time state.
+	pub fn rebuild_from_chain<Chain, Client>(
 		&self,
 		chain: &Chain,
 		client: &Client,
-		provider: &Provider,
 	) -> sp_blockchain::Result<()>
 	where
 		Chain: sp_blockchain::Backend<Block>,
 		Client: AuxStore,
-		Provider: CandidateViewProvider<Block>,
 		NumberFor<Block>: Add<Output = NumberFor<Block>> + One,
 	{
 		let info = chain.info();
 		let next_number = info.finalized_number + One::one();
-		let mut candidates = Vec::new();
+		let mut preferred: Option<Candidate<Block>> = None;
 		for hash in chain.children(info.finalized_hash)? {
 			let Some(header) = chain.header(hash)? else { continue };
 			if *header.number() != next_number || *header.parent_hash() != info.finalized_hash {
 				continue;
 			}
-			let view = provider.candidate_view(&header).map_err(|e| {
+			let view = find_pre_digest::<Block>(&header).map_err(|e| {
 				sp_blockchain::Error::Backend(format!(
 					"failed to rebuild SDF candidate {hash:?}: {e:?}",
 				))
 			})?;
-			candidates.push(Candidate {
-				parent_hash: info.finalized_hash,
-				number: next_number,
-				view,
-				hash,
-			});
+			let candidate =
+				Candidate { parent_hash: info.finalized_hash, number: next_number, view, hash };
+			if preferred.as_ref().is_none_or(|known| candidate.rank() < known.rank()) {
+				preferred = Some(candidate);
+			}
 		}
 
-		if candidates.is_empty() {
-			let key: &[u8] = CANDIDATE_STATE_KEY;
+		if let Some(candidate) = preferred {
+			let encoded = candidate.encode();
+			let insert = (PREFERRED_CANDIDATE_KEY, &encoded[..]);
+			client.insert_aux([&insert], [])?;
+			*self.state.write() = Some(candidate);
+		} else {
+			let key: &[u8] = PREFERRED_CANDIDATE_KEY;
 			client.insert_aux([], [&key])?;
 			*self.state.write() = None;
-		} else {
-			let snapshot = CandidateSnapshot {
-				parent_hash: info.finalized_hash,
-				parent_number: info.finalized_number,
-				candidates,
-			};
-			let encoded = snapshot.encode();
-			let insert = (CANDIDATE_STATE_KEY, &encoded[..]);
-			client.insert_aux([&insert], [])?;
-			*self.state.write() = Some(snapshot);
 		}
 
 		Ok(())
@@ -210,38 +134,31 @@ impl<Block: BlockT> CandidateStore<Block> {
 
 	pub(crate) fn prepare_insert(
 		&self,
-		parent_number: NumberFor<Block>,
 		candidate: Candidate<Block>,
-	) -> (Vec<u8>, bool, CandidateSnapshot<Block>) {
-		let mut next = self
+	) -> (Vec<u8>, bool, Candidate<Block>) {
+		let next = match self
 			.state
 			.read()
 			.as_ref()
-			.filter(|state| state.parent_hash == candidate.parent_hash)
-			.cloned()
-			.unwrap_or_else(|| CandidateSnapshot {
-				parent_hash: candidate.parent_hash,
-				parent_number,
-				candidates: Vec::new(),
-			});
-
-		if !next.candidates.iter().any(|known| known.hash == candidate.hash) {
-			next.candidates.push(candidate.clone());
-		}
-		let is_preferred = next.preferred().map(|known| known.hash) == Some(candidate.hash);
+			.filter(|known| known.parent_hash == candidate.parent_hash)
+		{
+			Some(known) if known.rank() <= candidate.rank() => known.clone(),
+			_ => candidate.clone(),
+		};
+		let is_preferred = next.hash == candidate.hash;
 		(next.encode(), is_preferred, next)
 	}
 
-	pub(crate) fn commit(&self, snapshot: CandidateSnapshot<Block>) {
-		*self.state.write() = Some(snapshot);
+	pub(crate) fn commit(&self, candidate: Candidate<Block>) {
+		*self.state.write() = Some(candidate);
 	}
 
-	/// Register atomic cleanup of the active candidate snapshot whenever finality advances.
+	/// Register atomic cleanup of the preferred candidate whenever finality advances.
 	pub fn register_finality_cleanup(&self, client: &impl PreCommitActions<Block>) {
 		let state = self.state.clone();
 		let action: OnFinalityAction<Block> = Box::new(move |_| {
 			*state.write() = None;
-			vec![(CANDIDATE_STATE_KEY.to_vec(), None)]
+			vec![(PREFERRED_CANDIDATE_KEY.to_vec(), None)]
 		});
 		client.register_finality_action(action);
 	}
@@ -253,8 +170,8 @@ impl<Block: BlockT> Default for CandidateStore<Block> {
 	}
 }
 
-pub(crate) fn candidate_auxiliary(encoded: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
-	(CANDIDATE_STATE_KEY.to_vec(), Some(encoded))
+pub(crate) fn preferred_candidate_auxiliary(encoded: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+	(PREFERRED_CANDIDATE_KEY.to_vec(), Some(encoded))
 }
 
 /// Result of checking a persistent local proposal lock.
@@ -285,7 +202,7 @@ pub enum ProposalLockError<Block: BlockT> {
 	Decode(codec::Error),
 }
 
-/// Persistent protection against signing two Aura proposals in one view.
+/// Persistent protection against signing two SDF proposals in one view.
 pub struct ProposalLockStore<Block: BlockT, Client> {
 	client: Arc<Client>,
 	serialize: Mutex<()>,
@@ -304,10 +221,10 @@ where
 	Block: BlockT,
 	Client: AuxStore,
 {
-	/// Persist `proposal_hash` before signing it. For Aura this is the pre-seal header hash.
+	/// Persist the pre-seal `proposal_hash` before signing it.
 	///
 	/// Repeating the same hash is permitted; attempting another hash for the same
-	/// `(GRANDPA set, finalized parent, Aura view)` is rejected.
+	/// `(GRANDPA set, finalized parent, SDF view)` is rejected.
 	pub fn check_and_lock(
 		&self,
 		set_id: u64,
@@ -339,8 +256,17 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use sc_client_api::Backend as _;
+	use sp_blockchain::HeaderBackend as _;
+	use sp_consensus::BlockOrigin;
+	use sp_runtime::generic::Digest;
 	use std::collections::HashMap;
-	use substrate_test_runtime_client::runtime::{Block, H256};
+	use substrate_test_runtime_client::prelude::BlockBuilderBuilder;
+	use substrate_test_runtime_client::{
+		runtime::{Block, H256},
+		ClientBlockImportExt, ClientExt, DefaultTestClientBuilderExt, TestClientBuilder,
+		TestClientBuilderExt,
+	};
 
 	#[derive(Default)]
 	struct MemoryAuxStore(Mutex<HashMap<Vec<u8>, Vec<u8>>>);
@@ -385,7 +311,7 @@ mod tests {
 		for order in [[late.clone(), early.clone()], [early.clone(), late.clone()]] {
 			let store = CandidateStore::<Block>::empty();
 			for value in order {
-				let (_, _, next) = store.prepare_insert(0, value);
+				let (_, _, next) = store.prepare_insert(value);
 				store.commit(next);
 			}
 			assert_eq!(store.preferred(parent).map(|value| value.hash), Some(early.hash));
@@ -398,9 +324,9 @@ mod tests {
 		let high = candidate(parent, H256::repeat_byte(9), 4);
 		let low = candidate(parent, H256::repeat_byte(2), 4);
 		let store = CandidateStore::<Block>::empty();
-		let (_, _, next) = store.prepare_insert(0, high);
+		let (_, _, next) = store.prepare_insert(high);
 		store.commit(next);
-		let (_, preferred, next) = store.prepare_insert(0, low.clone());
+		let (_, preferred, next) = store.prepare_insert(low.clone());
 		store.commit(next);
 
 		assert!(preferred);
@@ -408,20 +334,91 @@ mod tests {
 	}
 
 	#[test]
-	fn candidate_snapshot_survives_restart() {
+	fn worse_candidate_does_not_replace_preferred() {
+		let parent = H256::repeat_byte(1);
+		let preferred = candidate(parent, H256::repeat_byte(9), 4);
+		let worse = candidate(parent, H256::repeat_byte(1), 5);
+		let store = CandidateStore::<Block>::empty();
+		let (_, _, next) = store.prepare_insert(preferred.clone());
+		store.commit(next);
+
+		let (_, is_preferred, next) = store.prepare_insert(worse);
+		assert!(!is_preferred);
+		assert_eq!(next, preferred);
+		store.commit(next);
+		assert_eq!(store.preferred(parent), Some(preferred));
+	}
+
+	#[test]
+	fn changing_parent_resets_preferred_candidate() {
+		let old_parent = H256::repeat_byte(1);
+		let new_parent = H256::repeat_byte(2);
+		let old = candidate(old_parent, H256::repeat_byte(3), 1);
+		let new = candidate(new_parent, H256::repeat_byte(4), 99);
+		let store = CandidateStore::<Block>::empty();
+		let (_, _, next) = store.prepare_insert(old);
+		store.commit(next);
+
+		let (_, is_preferred, next) = store.prepare_insert(new.clone());
+		assert!(is_preferred);
+		assert_eq!(next, new);
+		store.commit(next);
+		assert_eq!(store.preferred(old_parent), None);
+		assert_eq!(store.preferred(new_parent), Some(new));
+	}
+
+	#[test]
+	fn preferred_candidate_survives_restart() {
 		let client = MemoryAuxStore::default();
 		let parent = H256::repeat_byte(1);
 		let value = candidate(parent, H256::repeat_byte(2), 4);
 		let store = CandidateStore::<Block>::empty();
-		let (encoded, _, next) = store.prepare_insert(0, value.clone());
+		let (encoded, _, next) = store.prepare_insert(value.clone());
 		store.commit(next);
-		let (key, encoded) = candidate_auxiliary(encoded);
+		let (key, encoded) = preferred_candidate_auxiliary(encoded);
 		let encoded = encoded.unwrap();
 		let insert = (&key[..], &encoded[..]);
 		client.insert_aux([&insert], std::iter::empty::<&&[u8]>()).unwrap();
 
 		let after_restart = CandidateStore::<Block>::load(&client).unwrap();
 		assert_eq!(after_restart.preferred(parent), Some(value));
+	}
+
+	#[test]
+	fn rebuild_recovers_a_child_imported_before_its_parent_was_finalized() {
+		let (client, backend) = TestClientBuilder::new().build_with_backend();
+		let client = Arc::new(client);
+		let genesis = client.info();
+		let parent = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(genesis.finalized_hash)
+			.with_parent_block_number(genesis.finalized_number)
+			.with_inherent_digests(Digest { logs: vec![crate::digests::pre_digest(0)] })
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		futures::executor::block_on(client.import(BlockOrigin::Own, parent.clone())).unwrap();
+
+		let child = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(parent.hash())
+			.with_parent_block_number(1)
+			.with_inherent_digests(Digest { logs: vec![crate::digests::pre_digest(1)] })
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		futures::executor::block_on(client.import(BlockOrigin::Own, child.clone())).unwrap();
+
+		client.finalize_block(parent.hash(), None).unwrap();
+		let store = CandidateStore::<Block>::empty();
+		store.rebuild_from_chain(backend.blockchain(), client.as_ref()).unwrap();
+
+		assert_eq!(
+			store.preferred(parent.hash()).map(|candidate| (candidate.hash, candidate.view)),
+			Some((child.hash(), 1)),
+		);
 	}
 
 	#[test]

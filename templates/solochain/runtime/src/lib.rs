@@ -77,12 +77,11 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 };
 
 mod block_times {
-	// /// Empty blocks are produced after this delay. Ready transactions may trigger a block earlier.
-	// pub const MILLI_SECS_PER_BLOCK: u64 = 6000;
+	/// How long an SDF view waits for a ready transaction before its leader attempts an empty block.
+	pub const IDLE_TIMEOUT: u64 = 500;
 
-	/// Aura keeps this wall-clock duration for author selection. Multiple sequential blocks may use
-	/// the same Aura slot; the node also uses this value as the empty-block delay.
-	pub const SLOT_DURATION: u64 = 500;
+	/// Time reserved for constructing a proposal after authoring is triggered.
+	pub const PROPOSAL_TIMEOUT: u64 = IDLE_TIMEOUT * 2 / 3;
 }
 pub use block_times::*;
 

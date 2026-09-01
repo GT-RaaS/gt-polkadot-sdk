@@ -82,7 +82,7 @@ mod block_times {
 
 	/// Aura keeps this wall-clock duration for author selection. Multiple sequential blocks may use
 	/// the same Aura slot; the node also uses this value as the empty-block delay.
-	pub const SLOT_DURATION: u64 = 1000;
+	pub const SLOT_DURATION: u64 = 500;
 }
 pub use block_times::*;
 

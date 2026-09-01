@@ -21494,6 +21494,7 @@ name = "sc-consensus-sdf"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "finality-grandpa",
  "futures",
  "futures-timer",
  "log",
@@ -21502,6 +21503,10 @@ dependencies = [
  "sc-client-api 47.0.0",
  "sc-consensus",
  "sc-consensus-grandpa",
+ "sc-network 0.58.0",
+ "sc-network-common 0.55.0",
+ "sc-network-gossip",
+ "sc-network-types 0.22.0",
  "sc-telemetry 33.0.0",
  "sc-transaction-pool-api 46.0.0",
  "sp-api 43.0.0",
@@ -21510,7 +21515,9 @@ dependencies = [
  "sp-blockchain 46.0.0",
  "sp-consensus 0.49.0",
  "sp-consensus-aura",
+ "sp-consensus-grandpa",
  "sp-core 43.0.0",
+ "sp-crypto-hashing 0.1.0",
  "sp-inherents 43.0.0",
  "sp-keystore 0.49.0",
  "sp-runtime 48.0.0",

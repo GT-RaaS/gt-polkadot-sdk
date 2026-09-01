@@ -9,13 +9,15 @@
 //!
 //! - authors build only on the current finalized head;
 //! - live import accepts candidates only when their parent is the current finalized head;
-//! - siblings are ranked by `(SDF view, block hash)`;
+//! - a weighted timeout certificate advances the current certified view;
+//! - only candidates in that view participate, with the smallest block hash preferred;
 //! - GRANDPA votes directly for the preferred sibling; and
 //! - an authority cannot sign two local proposals for one `(set, parent, view)`.
 //!
 //! Historical initial, warp and gap sync imports bypass the live gate. Aura authority identities
-//! and GRANDPA's voter, networking, quorum and justification machinery are intentionally reused;
-//! SDF owns scheduling, header digests, leader selection and seal verification.
+//! are reused for leaders, while GRANDPA authority identities and weights sign timeout votes over
+//! a separate SDF gossip protocol. GRANDPA's finality voter remains independent; SDF owns
+//! scheduling, timeout certification, header digests, leader selection and seal verification.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -25,6 +27,8 @@ mod candidate_store;
 mod digests;
 mod import_queue;
 mod select_chain;
+mod timeout;
+mod timeout_network;
 mod view_worker;
 mod worker;
 
@@ -33,11 +37,23 @@ pub use candidate_store::{
 	Candidate, CandidateStore, ProposalLockError, ProposalLockOutcome, ProposalLockStore,
 };
 pub use digests::{
-	check_header_view_and_seal, claim_view, find_pre_digest, pre_digest, seal, view_author,
-	PreDigestLookupError, SealVerificationError, View, SDF_ENGINE_ID,
+	check_header_timeout_certificate, check_header_view_and_seal, check_timeout_certificate,
+	claim_view, find_pre_digest, find_timeout_certificate, pre_digest, seal,
+	timeout_certificate_digest, view_author, ConsensusLog, PreDigestLookupError,
+	SealVerificationError, TimeoutDigestLookupError, View, ViewCertificateError, SDF_ENGINE_ID,
 };
 pub use import_queue::{import_queue, ImportQueueParams, SdfVerifier};
 pub use select_chain::{DeterministicCandidateSelectChain, FinalizedHeadSelectChain};
+pub use timeout::{
+	assemble_timeout_certificate, authority_set_commitment, verify_timeout_certificate,
+	verify_timeout_statement, verify_timeout_vote, AuthoritySetHash, CertificateWeight,
+	SignedTimeout, SignedTimeoutVote, TimeoutCertificate, TimeoutContext, TimeoutMessage,
+	TimeoutStatement, TimeoutValidationError, TIMEOUT_DOMAIN,
+};
+pub use timeout_network::{
+	build_timeout_network, timeout_peers_set_config, timeout_protocol_name,
+	TimeoutCertificateStream, TimeoutHandle, TimeoutNetworkParams, TimeoutRequestError,
+};
 pub use view_worker::{start_view_worker, ViewInfo, ViewWorkerParams, Worker, WorkerOutcome};
 pub use worker::{build_sdf_worker, BuildSdfWorkerParams, CandidateRebuilder, SdfWorker};
 

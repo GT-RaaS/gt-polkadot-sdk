@@ -59,7 +59,7 @@ where
 	}
 }
 
-/// GRANDPA select chain for a finalized head and its deterministically ranked direct children.
+/// GRANDPA select chain for a finalized head and the preferred candidate in its certified view.
 pub struct DeterministicCandidateSelectChain<Block: BlockT, Client> {
 	client: Arc<Client>,
 	candidates: CandidateStore<Block>,

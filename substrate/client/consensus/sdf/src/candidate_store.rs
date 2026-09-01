@@ -5,16 +5,26 @@
 
 //! Persistent candidate and local proposal state.
 
-use std::{marker::PhantomData, ops::Add, sync::Arc};
+use std::{fmt::Debug, marker::PhantomData, ops::Add, sync::Arc};
 
-use codec::{Decode, Encode};
+use codec::{Codec, Decode, DecodeAll, Encode};
 use parking_lot::{Mutex, RwLock};
 use sc_client_api::{backend::AuxStore, OnFinalityAction, PreCommitActions};
-use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One};
+use sp_api::{ApiExt, ProvideRuntimeApi};
+use sp_consensus_aura::AuraApi;
+use sp_consensus_grandpa::GrandpaApi;
+use sp_core::crypto::Pair;
+use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, One, Zero};
 
-use crate::digests::find_pre_digest;
+use crate::{
+	digests::{
+		check_header_timeout_certificate, check_header_view_and_seal, check_timeout_certificate,
+		fetch_authorities, find_pre_digest,
+	},
+	TimeoutCertificate,
+};
 
-const PREFERRED_CANDIDATE_KEY: &[u8] = b"sdf/preferred-candidate/v1";
+const CERTIFIED_CANDIDATE_STATE_KEY: &[u8] = b"sdf/certified-candidate/v2";
 const PROPOSAL_LOCK_PREFIX: &[u8] = b"sdf/proposal-lock/v1/";
 
 /// A verified direct child of a finalized block.
@@ -30,20 +40,90 @@ pub struct Candidate<Block: BlockT> {
 	pub hash: Block::Hash,
 }
 
-impl<Block: BlockT> Candidate<Block> {
-	fn rank(&self) -> (u64, Block::Hash) {
-		(self.view, self.hash)
+/// The certified view and preferred candidate for the current finalized parent.
+///
+/// A timeout certificate for view `v` advances `certified_view` to `v + 1`. Candidates below
+/// that floor remain valid imported blocks, but are deliberately absent from `preferred`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+pub(crate) struct CertifiedCandidateState<Block: BlockT> {
+	parent_hash: Block::Hash,
+	certified_view: u64,
+	certificate: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+	preferred: Option<Candidate<Block>>,
+}
+
+impl<Block: BlockT> CertifiedCandidateState<Block> {
+	fn new(parent_hash: Block::Hash, certified_view: u64) -> Self {
+		Self { parent_hash, certified_view, certificate: None, preferred: None }
+	}
+
+	/// Consider a candidate whose verifier marker carries the certificate checked for its view.
+	fn consider(
+		&mut self,
+		candidate: Candidate<Block>,
+		verified: bool,
+		certificate: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+	) -> bool {
+		debug_assert_eq!(self.parent_hash, candidate.parent_hash);
+
+		if !verified || candidate.view < self.certified_view {
+			return false;
+		}
+
+		if candidate.view > self.certified_view {
+			if certificate.as_ref().and_then(TimeoutCertificate::certified_view)
+				!= Some(candidate.view)
+			{
+				return false;
+			}
+			self.certified_view = candidate.view;
+			self.certificate = certificate;
+			self.preferred = Some(candidate);
+			return true;
+		}
+		if certificate.as_ref().and_then(TimeoutCertificate::certified_view) == Some(candidate.view)
+		{
+			self.certificate = certificate;
+		}
+
+		match &self.preferred {
+			Some(known) if known.hash <= candidate.hash => known.hash == candidate.hash,
+			_ => {
+				self.preferred = Some(candidate);
+				true
+			},
+		}
+	}
+
+	fn install_certificate(
+		&mut self,
+		certificate: TimeoutCertificate<Block::Hash, NumberFor<Block>>,
+	) -> bool {
+		let Some(certified_view) = certificate.certified_view() else { return false };
+		if certified_view < self.certified_view
+			|| (certified_view == self.certified_view
+				&& self.certificate.as_ref() == Some(&certificate))
+		{
+			return false;
+		}
+
+		if certified_view > self.certified_view {
+			self.certified_view = certified_view;
+			self.preferred = None;
+		}
+		self.certificate = Some(certificate);
+		true
 	}
 }
 
-/// Persistent preferred candidate for the one currently unfinalized height.
+/// Persistent certified view and preferred candidate for the one currently unfinalized height.
 ///
-/// Only the running minimum by `(view, hash)` is retained. It is attached to the same auxiliary
-/// transaction as block import and published in memory only after the inner importer reports
-/// `Imported`.
+/// Only the running minimum hash in the highest certified view is retained. Candidate updates are
+/// attached to the same auxiliary transaction as block import and published in memory only after
+/// the inner importer reports `Imported`.
 #[derive(Clone)]
 pub struct CandidateStore<Block: BlockT> {
-	state: Arc<RwLock<Option<Candidate<Block>>>>,
+	state: Arc<RwLock<Option<CertifiedCandidateState<Block>>>>,
 	pub(crate) import_lock: Arc<futures::lock::Mutex<()>>,
 }
 
@@ -51,11 +131,11 @@ impl<Block: BlockT> CandidateStore<Block> {
 	/// Load candidate state from the client's auxiliary database.
 	pub fn load(client: &impl AuxStore) -> sp_blockchain::Result<Self> {
 		let state = client
-			.get_aux(PREFERRED_CANDIDATE_KEY)?
+			.get_aux(CERTIFIED_CANDIDATE_STATE_KEY)?
 			.map(|encoded| {
-				Candidate::<Block>::decode(&mut &encoded[..]).map_err(|error| {
+				CertifiedCandidateState::<Block>::decode_all(&mut &encoded[..]).map_err(|error| {
 					sp_blockchain::Error::Backend(format!(
-						"Failed to decode the preferred SDF candidate: {error}",
+						"Failed to decode the certified SDF candidate state: {error}",
 					))
 				})
 			})
@@ -74,8 +154,29 @@ impl<Block: BlockT> CandidateStore<Block> {
 		self.state
 			.read()
 			.as_ref()
-			.filter(|candidate| candidate.parent_hash == parent_hash)
-			.cloned()
+			.filter(|state| state.parent_hash == parent_hash)
+			.and_then(|state| state.preferred.clone())
+	}
+
+	/// Return the highest certified view for `parent_hash`.
+	pub fn certified_view(&self, parent_hash: Block::Hash) -> Option<u64> {
+		self.state
+			.read()
+			.as_ref()
+			.filter(|state| state.parent_hash == parent_hash)
+			.map(|state| state.certified_view)
+	}
+
+	/// Return the certified view together with the TC required to propose in it.
+	pub fn certified_round(
+		&self,
+		parent_hash: Block::Hash,
+	) -> Option<(u64, Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>)> {
+		self.state
+			.read()
+			.as_ref()
+			.filter(|state| state.parent_hash == parent_hash)
+			.map(|state| (state.certified_view, state.certificate.clone()))
 	}
 
 	/// Return whether any candidate is known for `parent_hash`.
@@ -83,51 +184,147 @@ impl<Block: BlockT> CandidateStore<Block> {
 		self.preferred(parent_hash).is_some()
 	}
 
-	/// Rebuild the preferred candidate from all direct children of the finalized head.
+	/// Rebuild the certified view and preferred candidate from the finalized head and its children.
 	///
 	/// Call this before scheduling each finalized parent. Initial, warp and gap sync intentionally
 	/// bypass the live finalized-parent gate, so the next unfinalized height may need to be recovered
 	/// from the backend rather than import-time state.
-	pub fn rebuild_from_chain<Chain, Client>(
+	pub fn rebuild_from_chain<P, Chain, Client>(
 		&self,
 		chain: &Chain,
 		client: &Client,
 	) -> sp_blockchain::Result<()>
 	where
+		P: Pair,
+		P::Public: Codec + Debug + PartialEq,
+		P::Signature: Codec,
 		Chain: sp_blockchain::Backend<Block>,
-		Client: AuxStore,
-		NumberFor<Block>: Add<Output = NumberFor<Block>> + One,
+		Client: AuxStore + sp_blockchain::HeaderBackend<Block> + ProvideRuntimeApi<Block>,
+		Client::Api: AuraApi<Block, P::Public> + GrandpaApi<Block> + ApiExt<Block>,
+		NumberFor<Block>: Add<Output = NumberFor<Block>> + One + Zero,
 	{
 		let info = chain.info();
 		let next_number = info.finalized_number + One::one();
-		let mut preferred: Option<Candidate<Block>> = None;
+		let (parent, parent_view, base_view) = if info.finalized_number.is_zero() {
+			let parent = chain.header(info.finalized_hash)?.ok_or_else(|| {
+				sp_blockchain::Error::Backend(format!(
+					"missing finalized SDF header {:?}",
+					info.finalized_hash,
+				))
+			})?;
+			(parent, None, 0)
+		} else {
+			let parent = chain.header(info.finalized_hash)?.ok_or_else(|| {
+				sp_blockchain::Error::Backend(format!(
+					"missing finalized SDF header {:?}",
+					info.finalized_hash,
+				))
+			})?;
+			let parent_view = find_pre_digest::<Block>(&parent).map_err(|error| {
+				sp_blockchain::Error::Backend(format!(
+					"failed to read finalized SDF view {:?}: {error:?}",
+					info.finalized_hash,
+				))
+			})?;
+			let base_view = parent_view
+				.checked_add(1)
+				.ok_or_else(|| sp_blockchain::Error::Backend("SDF view exhausted".into()))?;
+			(parent, Some(parent_view), base_view)
+		};
+		let genesis_hash = client
+			.hash(Zero::zero())?
+			.ok_or_else(|| sp_blockchain::Error::Backend("missing SDF genesis header".into()))?;
+		let leader_authorities =
+			fetch_authorities::<P::Public, Block, Client>(client, info.finalized_hash)
+				.map_err(|error| sp_blockchain::Error::Backend(error.to_string()))?;
+		let mut runtime_api = client.runtime_api();
+		runtime_api.set_call_context(sp_core::traits::CallContext::Onchain { import: false });
+		let timeout_authorities = runtime_api
+			.grandpa_authorities(info.finalized_hash)
+			.map_err(|error| sp_blockchain::Error::Backend(error.to_string()))?;
+		let set_id = runtime_api
+			.current_set_id(info.finalized_hash)
+			.map_err(|error| sp_blockchain::Error::Backend(error.to_string()))?;
+		let mut state = match self
+			.state
+			.read()
+			.as_ref()
+			.filter(|state| {
+				state.parent_hash == info.finalized_hash && state.certified_view >= base_view
+			})
+			.cloned()
+		{
+			Some(mut state) => {
+				// Recompute the running minimum from the backend, but preserve only a fully
+				// revalidated bare TC that advanced the floor before any proposal arrived.
+				state.certificate = check_timeout_certificate::<Block>(
+					state.certificate,
+					state.certified_view,
+					parent_view,
+					genesis_hash,
+					info.finalized_hash,
+					*parent.number(),
+					set_id,
+					&timeout_authorities,
+				)
+				.map_err(|error| {
+					sp_blockchain::Error::Backend(format!(
+						"invalid persisted SDF certified-view state for {:?}: {error}",
+						info.finalized_hash,
+					))
+				})?;
+				state.preferred = None;
+				state
+			},
+			None => CertifiedCandidateState::new(info.finalized_hash, base_view),
+		};
 		for hash in chain.children(info.finalized_hash)? {
 			let Some(header) = chain.header(hash)? else { continue };
 			if *header.number() != next_number || *header.parent_hash() != info.finalized_hash {
 				continue;
 			}
-			let view = find_pre_digest::<Block>(&header).map_err(|e| {
-				sp_blockchain::Error::Backend(format!(
-					"failed to rebuild SDF candidate {hash:?}: {e:?}",
-				))
-			})?;
+			let (pre_header, view, _) = match check_header_view_and_seal::<Block, P>(
+				header,
+				&leader_authorities,
+				parent_view,
+			) {
+				Ok(verified) => verified,
+				Err(error) => {
+					log::warn!(
+						target: "sdf::candidate-store",
+						"Ignoring unverified SDF child {hash:?} while rebuilding: {error}",
+					);
+					continue;
+				},
+			};
+			let certificate = match check_header_timeout_certificate::<Block>(
+				&pre_header,
+				view,
+				parent_view,
+				genesis_hash,
+				info.finalized_hash,
+				*parent.number(),
+				set_id,
+				&timeout_authorities,
+			) {
+				Ok(certificate) => certificate,
+				Err(error) => {
+					log::warn!(
+						target: "sdf::candidate-store",
+						"Ignoring uncertified SDF child {hash:?} while rebuilding: {error}",
+					);
+					continue;
+				},
+			};
 			let candidate =
 				Candidate { parent_hash: info.finalized_hash, number: next_number, view, hash };
-			if preferred.as_ref().is_none_or(|known| candidate.rank() < known.rank()) {
-				preferred = Some(candidate);
-			}
+			state.consider(candidate, true, certificate);
 		}
 
-		if let Some(candidate) = preferred {
-			let encoded = candidate.encode();
-			let insert = (PREFERRED_CANDIDATE_KEY, &encoded[..]);
-			client.insert_aux([&insert], [])?;
-			*self.state.write() = Some(candidate);
-		} else {
-			let key: &[u8] = PREFERRED_CANDIDATE_KEY;
-			client.insert_aux([], [&key])?;
-			*self.state.write() = None;
-		}
+		let encoded = state.encode();
+		let insert = (CERTIFIED_CANDIDATE_STATE_KEY, &encoded[..]);
+		client.insert_aux([&insert], [])?;
+		*self.state.write() = Some(state);
 
 		Ok(())
 	}
@@ -135,31 +332,56 @@ impl<Block: BlockT> CandidateStore<Block> {
 	pub(crate) fn prepare_insert(
 		&self,
 		candidate: Candidate<Block>,
-	) -> (Vec<u8>, bool, Candidate<Block>) {
-		let next = match self
+		base_view: u64,
+		verified: bool,
+		certificate: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+	) -> (Vec<u8>, bool, CertifiedCandidateState<Block>) {
+		let mut next = match self
 			.state
 			.read()
 			.as_ref()
-			.filter(|known| known.parent_hash == candidate.parent_hash)
+			.filter(|state| state.parent_hash == candidate.parent_hash)
 		{
-			Some(known) if known.rank() <= candidate.rank() => known.clone(),
-			_ => candidate.clone(),
+			Some(state) => state.clone(),
+			None => CertifiedCandidateState::new(candidate.parent_hash, base_view),
 		};
-		let is_preferred = next.hash == candidate.hash;
+		let is_preferred = next.consider(candidate, verified, certificate);
 		(next.encode(), is_preferred, next)
 	}
 
-	pub(crate) fn commit(&self, candidate: Candidate<Block>) {
-		*self.state.write() = Some(candidate);
+	pub(crate) fn prepare_install_certificate(
+		&self,
+		parent_hash: Block::Hash,
+		certificate: TimeoutCertificate<Block::Hash, NumberFor<Block>>,
+	) -> Option<(Vec<u8>, CertifiedCandidateState<Block>)> {
+		let certified_view = certificate.certified_view()?;
+		let next = match self.state.read().as_ref().filter(|state| state.parent_hash == parent_hash)
+		{
+			Some(state) => {
+				let mut next = state.clone();
+				if !next.install_certificate(certificate) {
+					return None;
+				}
+				next
+			},
+			None => {
+				let mut next = CertifiedCandidateState::new(parent_hash, certified_view);
+				next.certificate = Some(certificate);
+				next
+			},
+		};
+
+		Some((next.encode(), next))
 	}
 
-	/// Register atomic cleanup of the preferred candidate whenever finality advances.
+	pub(crate) fn commit(&self, state: CertifiedCandidateState<Block>) {
+		*self.state.write() = Some(state);
+	}
+
+	/// Register atomic cleanup of the certified candidate state whenever finality advances.
 	pub fn register_finality_cleanup(&self, client: &impl PreCommitActions<Block>) {
-		let state = self.state.clone();
-		let action: OnFinalityAction<Block> = Box::new(move |_| {
-			*state.write() = None;
-			vec![(PREFERRED_CANDIDATE_KEY.to_vec(), None)]
-		});
+		let action: OnFinalityAction<Block> =
+			Box::new(move |_| vec![(CERTIFIED_CANDIDATE_STATE_KEY.to_vec(), None)]);
 		client.register_finality_action(action);
 	}
 }
@@ -170,8 +392,12 @@ impl<Block: BlockT> Default for CandidateStore<Block> {
 	}
 }
 
-pub(crate) fn preferred_candidate_auxiliary(encoded: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
-	(PREFERRED_CANDIDATE_KEY.to_vec(), Some(encoded))
+pub(crate) fn certified_candidate_auxiliary(encoded: Vec<u8>) -> (Vec<u8>, Option<Vec<u8>>) {
+	(CERTIFIED_CANDIDATE_STATE_KEY.to_vec(), Some(encoded))
+}
+
+pub(crate) fn certified_candidate_auxiliary_key() -> &'static [u8] {
+	CERTIFIED_CANDIDATE_STATE_KEY
 }
 
 /// Result of checking a persistent local proposal lock.
@@ -259,6 +485,7 @@ mod tests {
 	use sc_client_api::Backend as _;
 	use sp_blockchain::HeaderBackend as _;
 	use sp_consensus::BlockOrigin;
+	use sp_consensus_grandpa::AuthorityPair;
 	use sp_runtime::generic::Digest;
 	use std::collections::HashMap;
 	use substrate_test_runtime_client::prelude::BlockBuilderBuilder;
@@ -302,19 +529,44 @@ mod tests {
 		Candidate { parent_hash: parent, number: 1, view, hash }
 	}
 
-	#[test]
-	fn candidate_order_is_independent_of_import_order() {
-		let parent = H256::repeat_byte(1);
-		let early = candidate(parent, H256::repeat_byte(9), 4);
-		let late = candidate(parent, H256::repeat_byte(1), 5);
+	fn certificate_for(parent: H256, certified_view: u64) -> TimeoutCertificate<H256, u64> {
+		let pair = AuthorityPair::from_seed(&[7; 32]);
+		let authorities = vec![(pair.public(), 1)];
+		let statement = crate::TimeoutStatement::new(
+			crate::TimeoutContext {
+				genesis_hash: H256::repeat_byte(9),
+				set_id: 3,
+				parent_hash: parent,
+				parent_number: 0,
+				timed_out_view: certified_view - 1,
+			},
+			&authorities,
+		)
+		.unwrap();
+		let signature = pair.sign(&statement.encode());
+		TimeoutCertificate {
+			statement,
+			signatures: vec![crate::SignedTimeout { authority: pair.public(), signature }],
+		}
+	}
 
-		for order in [[late.clone(), early.clone()], [early.clone(), late.clone()]] {
+	#[test]
+	fn highest_certified_view_wins_independently_of_import_order() {
+		let parent = H256::repeat_byte(1);
+		let old_view = candidate(parent, H256::repeat_byte(9), 4);
+		let certified_view = candidate(parent, H256::repeat_byte(1), 5);
+
+		for order in
+			[[certified_view.clone(), old_view.clone()], [old_view.clone(), certified_view.clone()]]
+		{
 			let store = CandidateStore::<Block>::empty();
 			for value in order {
-				let (_, _, next) = store.prepare_insert(value);
+				let certificate = (value.view > 4).then(|| certificate_for(parent, value.view));
+				let (_, _, next) = store.prepare_insert(value, 4, true, certificate);
 				store.commit(next);
 			}
-			assert_eq!(store.preferred(parent).map(|value| value.hash), Some(early.hash));
+			assert_eq!(store.preferred(parent).map(|value| value.hash), Some(certified_view.hash),);
+			assert_eq!(store.certified_view(parent), Some(5));
 		}
 	}
 
@@ -324,9 +576,9 @@ mod tests {
 		let high = candidate(parent, H256::repeat_byte(9), 4);
 		let low = candidate(parent, H256::repeat_byte(2), 4);
 		let store = CandidateStore::<Block>::empty();
-		let (_, _, next) = store.prepare_insert(high);
+		let (_, _, next) = store.prepare_insert(high, 4, true, None);
 		store.commit(next);
-		let (_, preferred, next) = store.prepare_insert(low.clone());
+		let (_, preferred, next) = store.prepare_insert(low.clone(), 4, true, None);
 		store.commit(next);
 
 		assert!(preferred);
@@ -334,19 +586,73 @@ mod tests {
 	}
 
 	#[test]
-	fn worse_candidate_does_not_replace_preferred() {
+	fn unverified_higher_view_does_not_advance_the_certified_floor() {
 		let parent = H256::repeat_byte(1);
-		let preferred = candidate(parent, H256::repeat_byte(9), 4);
-		let worse = candidate(parent, H256::repeat_byte(1), 5);
+		let high = candidate(parent, H256::repeat_byte(9), 7);
 		let store = CandidateStore::<Block>::empty();
-		let (_, _, next) = store.prepare_insert(preferred.clone());
+		let (_, preferred, next) = store.prepare_insert(high, 4, false, None);
 		store.commit(next);
 
-		let (_, is_preferred, next) = store.prepare_insert(worse);
+		assert!(!preferred);
+		assert_eq!(store.certified_view(parent), Some(4));
+		assert_eq!(store.preferred(parent), None);
+	}
+
+	#[test]
+	fn unverified_base_view_candidate_is_not_preferred() {
+		let parent = H256::repeat_byte(1);
+		let base = candidate(parent, H256::repeat_byte(9), 4);
+		let store = CandidateStore::<Block>::empty();
+		let (_, preferred, next) = store.prepare_insert(base, 4, false, None);
+		store.commit(next);
+
+		assert!(!preferred);
+		assert_eq!(store.certified_view(parent), Some(4));
+		assert_eq!(store.preferred(parent), None);
+	}
+
+	#[test]
+	fn old_view_candidate_does_not_replace_preferred() {
+		let parent = H256::repeat_byte(1);
+		let preferred = candidate(parent, H256::repeat_byte(9), 5);
+		let old = candidate(parent, H256::repeat_byte(1), 4);
+		let store = CandidateStore::<Block>::empty();
+		let (_, _, next) =
+			store.prepare_insert(preferred.clone(), 4, true, Some(certificate_for(parent, 5)));
+		store.commit(next);
+
+		let (_, is_preferred, next) = store.prepare_insert(old, 4, true, None);
 		assert!(!is_preferred);
-		assert_eq!(next, preferred);
 		store.commit(next);
 		assert_eq!(store.preferred(parent), Some(preferred));
+	}
+
+	#[test]
+	fn timeout_certificate_closes_the_old_view() {
+		let parent = H256::repeat_byte(1);
+		let old = candidate(parent, H256::repeat_byte(2), 4);
+		let store = CandidateStore::<Block>::empty();
+		let (_, _, next) = store.prepare_insert(old.clone(), 4, true, None);
+		store.commit(next);
+
+		let (_, next) =
+			store.prepare_install_certificate(parent, certificate_for(parent, 5)).unwrap();
+		store.commit(next);
+		assert_eq!(store.certified_view(parent), Some(5));
+		assert_eq!(store.preferred(parent), None);
+		assert!(!store.has_candidate(parent));
+
+		let (_, is_preferred, next) = store.prepare_insert(old, 4, true, None);
+		assert!(!is_preferred);
+		store.commit(next);
+		assert_eq!(store.preferred(parent), None);
+
+		let current = candidate(parent, H256::repeat_byte(3), 5);
+		let (_, is_preferred, next) =
+			store.prepare_insert(current.clone(), 4, true, Some(certificate_for(parent, 5)));
+		assert!(is_preferred);
+		store.commit(next);
+		assert_eq!(store.preferred(parent), Some(current));
 	}
 
 	#[test]
@@ -356,12 +662,12 @@ mod tests {
 		let old = candidate(old_parent, H256::repeat_byte(3), 1);
 		let new = candidate(new_parent, H256::repeat_byte(4), 99);
 		let store = CandidateStore::<Block>::empty();
-		let (_, _, next) = store.prepare_insert(old);
+		let (_, _, next) = store.prepare_insert(old, 1, true, None);
 		store.commit(next);
 
-		let (_, is_preferred, next) = store.prepare_insert(new.clone());
+		let (_, is_preferred, next) = store.prepare_insert(new.clone(), 99, true, None);
 		assert!(is_preferred);
-		assert_eq!(next, new);
+		assert_eq!(next.preferred, Some(new.clone()));
 		store.commit(next);
 		assert_eq!(store.preferred(old_parent), None);
 		assert_eq!(store.preferred(new_parent), Some(new));
@@ -373,15 +679,79 @@ mod tests {
 		let parent = H256::repeat_byte(1);
 		let value = candidate(parent, H256::repeat_byte(2), 4);
 		let store = CandidateStore::<Block>::empty();
-		let (encoded, _, next) = store.prepare_insert(value.clone());
+		let (encoded, _, next) = store.prepare_insert(value.clone(), 4, true, None);
 		store.commit(next);
-		let (key, encoded) = preferred_candidate_auxiliary(encoded);
+		let (key, encoded) = certified_candidate_auxiliary(encoded);
 		let encoded = encoded.unwrap();
 		let insert = (&key[..], &encoded[..]);
 		client.insert_aux([&insert], std::iter::empty::<&&[u8]>()).unwrap();
 
 		let after_restart = CandidateStore::<Block>::load(&client).unwrap();
 		assert_eq!(after_restart.preferred(parent), Some(value));
+		assert_eq!(after_restart.certified_view(parent), Some(4));
+	}
+
+	#[test]
+	fn certified_view_without_candidate_survives_restart() {
+		let client = MemoryAuxStore::default();
+		let parent = H256::repeat_byte(1);
+		let store = CandidateStore::<Block>::empty();
+		let certificate = certificate_for(parent, 7);
+		let (encoded, next) =
+			store.prepare_install_certificate(parent, certificate.clone()).unwrap();
+		store.commit(next);
+		let (key, encoded) = certified_candidate_auxiliary(encoded);
+		let encoded = encoded.unwrap();
+		let insert = (&key[..], &encoded[..]);
+		client.insert_aux([&insert], std::iter::empty::<&&[u8]>()).unwrap();
+
+		let after_restart = CandidateStore::<Block>::load(&client).unwrap();
+		assert_eq!(after_restart.certified_view(parent), Some(7));
+		assert_eq!(after_restart.certified_round(parent), Some((7, Some(certificate))));
+		assert_eq!(after_restart.preferred(parent), None);
+	}
+
+	#[test]
+	fn candidate_state_decode_rejects_trailing_bytes() {
+		let client = MemoryAuxStore::default();
+		let mut encoded = CertifiedCandidateState::<Block>::new(H256::repeat_byte(1), 0).encode();
+		encoded.push(0xff);
+		let insert = (CERTIFIED_CANDIDATE_STATE_KEY, &encoded[..]);
+		client.insert_aux([&insert], std::iter::empty::<&&[u8]>()).unwrap();
+
+		assert!(CandidateStore::<Block>::load(&client).is_err());
+	}
+
+	#[test]
+	fn rebuild_rejects_a_persisted_certificate_for_the_base_view() {
+		let (client, backend) = TestClientBuilder::new().build_with_backend();
+		let client = Arc::new(client);
+		let genesis = client.info();
+		let parent = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(genesis.finalized_hash)
+			.with_parent_block_number(genesis.finalized_number)
+			.with_inherent_digests(Digest { logs: vec![crate::digests::pre_digest(0)] })
+			.build()
+			.unwrap()
+			.build()
+			.unwrap()
+			.block;
+		futures::executor::block_on(client.import(BlockOrigin::Own, parent.clone())).unwrap();
+		client.finalize_block(parent.hash(), None).unwrap();
+
+		let store = CandidateStore::<Block>::empty();
+		let (_, invalid) = store
+			.prepare_install_certificate(parent.hash(), certificate_for(parent.hash(), 1))
+			.unwrap();
+		store.commit(invalid);
+
+		let error = store
+			.rebuild_from_chain::<sp_consensus_aura::sr25519::AuthorityPair, _, _>(
+				backend.blockchain(),
+				client.as_ref(),
+			)
+			.unwrap_err();
+		assert!(error.to_string().contains("unexpectedly carries a timeout certificate"));
 	}
 
 	#[test]
@@ -409,15 +779,36 @@ mod tests {
 			.build()
 			.unwrap()
 			.block;
-		futures::executor::block_on(client.import(BlockOrigin::Own, child.clone())).unwrap();
+		let (child_header, child_body) = child.deconstruct();
+		let leader = sp_consensus_aura::sr25519::AuthorityPair::from_string("//Bob", None)
+			.expect("Bob test key is valid");
+		let signature = leader.sign(child_header.hash().as_ref());
+		let seal = sp_runtime::DigestItem::Seal(crate::SDF_ENGINE_ID, signature.encode());
+		let mut full_header = child_header.clone();
+		full_header.digest_mut().push(seal.clone());
+		let child_hash = full_header.hash();
+		let mut child_import = sc_consensus::BlockImportParams::new(BlockOrigin::Own, child_header);
+		child_import.body = Some(child_body);
+		child_import.post_digests.push(seal);
+		child_import.fork_choice = Some(sc_consensus::ForkChoiceStrategy::LongestChain);
+		futures::executor::block_on(sc_consensus::BlockImport::import_block(
+			client.as_ref(),
+			child_import,
+		))
+		.unwrap();
 
 		client.finalize_block(parent.hash(), None).unwrap();
 		let store = CandidateStore::<Block>::empty();
-		store.rebuild_from_chain(backend.blockchain(), client.as_ref()).unwrap();
+		store
+			.rebuild_from_chain::<sp_consensus_aura::sr25519::AuthorityPair, _, _>(
+				backend.blockchain(),
+				client.as_ref(),
+			)
+			.unwrap();
 
 		assert_eq!(
 			store.preferred(parent.hash()).map(|candidate| (candidate.hash, candidate.view)),
-			Some((child.hash(), 1)),
+			Some((child_hash, 1)),
 		);
 	}
 

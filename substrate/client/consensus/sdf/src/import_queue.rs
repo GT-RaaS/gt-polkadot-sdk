@@ -19,11 +19,15 @@ use sp_block_builder::BlockBuilder as BlockBuilderApi;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::Error as ConsensusError;
 use sp_consensus_aura::AuraApi;
+use sp_consensus_grandpa::GrandpaApi;
 use sp_core::crypto::Pair;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, Zero};
 
-use crate::digests::{check_header_view_and_seal, find_pre_digest};
+use crate::block_import::{VerifiedCandidateView, VERIFIED_CANDIDATE_VIEW_INTERMEDIATE};
+use crate::digests::{
+	check_header_timeout_certificate, check_header_view_and_seal, find_pre_digest,
+};
 
 const LOG_TARGET: &str = "sdf::import-queue";
 
@@ -46,7 +50,7 @@ impl<B, C, P, CIDP> Verifier<B> for SdfVerifier<C, P, CIDP, B>
 where
 	B: BlockT,
 	C: HeaderBackend<B> + ProvideRuntimeApi<B> + Send + Sync,
-	C::Api: BlockBuilderApi<B> + AuraApi<B, P::Public> + ApiExt<B>,
+	C::Api: BlockBuilderApi<B> + AuraApi<B, P::Public> + GrandpaApi<B> + ApiExt<B>,
 	P: Pair + Send + Sync,
 	P::Public: Codec + Debug + PartialEq,
 	P::Signature: Codec,
@@ -89,6 +93,32 @@ where
 			check_header_view_and_seal::<B, P>(block.header, &authorities, parent_view)
 				.map_err(|error| format!("SDF header {hash:?} rejected: {error}"))?;
 
+		let genesis_hash = self
+			.client
+			.hash(Zero::zero())
+			.map_err(|error| format!("Could not read SDF genesis hash: {error}"))?
+			.ok_or("SDF genesis header is unavailable")?;
+		let mut runtime_api = self.client.runtime_api();
+		runtime_api.set_call_context(sp_core::traits::CallContext::Onchain { import: false });
+		let timeout_authorities =
+			runtime_api.grandpa_authorities(parent_hash).map_err(|error| {
+				format!("Could not fetch GRANDPA authorities at {parent_hash:?}: {error}")
+			})?;
+		let timeout_set_id = runtime_api.current_set_id(parent_hash).map_err(|error| {
+			format!("Could not fetch GRANDPA set id at {parent_hash:?}: {error}")
+		})?;
+		let timeout_certificate = check_header_timeout_certificate::<B>(
+			&pre_header,
+			view,
+			parent_view,
+			genesis_hash,
+			parent_hash,
+			*parent.number(),
+			timeout_set_id,
+			&timeout_authorities,
+		)
+		.map_err(|error| format!("SDF header {hash:?} rejected: {error}"))?;
+
 		if let Some(inner_body) = block.body.take() {
 			let checked_block = B::new(pre_header.clone(), inner_body);
 			if self
@@ -126,6 +156,10 @@ where
 
 		trace!(target: LOG_TARGET, "Checked SDF header {hash:?} at view {view}; importing");
 		block.header = pre_header;
+		block.insert_intermediate(
+			VERIFIED_CANDIDATE_VIEW_INTERMEDIATE,
+			VerifiedCandidateView::<B> { view, timeout_certificate },
+		);
 		block.post_digests.push(seal);
 		block.fork_choice = Some(ForkChoiceStrategy::LongestChain);
 		block.post_hash = Some(hash);
@@ -163,7 +197,7 @@ pub fn import_queue<P, Block, I, C, S, CIDP>(
 where
 	Block: BlockT,
 	C: 'static + ProvideRuntimeApi<Block> + HeaderBackend<Block> + Send + Sync,
-	C::Api: BlockBuilderApi<Block> + AuraApi<Block, P::Public> + ApiExt<Block>,
+	C::Api: BlockBuilderApi<Block> + AuraApi<Block, P::Public> + GrandpaApi<Block> + ApiExt<Block>,
 	I: BlockImport<Block, Error = ConsensusError> + Send + Sync + 'static,
 	P: Pair + Send + Sync + 'static,
 	P::Public: Codec + Debug + PartialEq,

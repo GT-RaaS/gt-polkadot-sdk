@@ -810,8 +810,8 @@ impl<T: Config> CachedContract<T> {
 
 	/// Load the `contract_info` from storage if necessary.
 	fn load(&mut self, account_id: &T::AccountId) {
-		if let CachedContract::Invalidated = self &&
-			let Some(contract) =
+		if let CachedContract::Invalidated = self
+			&& let Some(contract) =
 				AccountInfo::<T>::load_contract(&T::AddressMapper::to_address(account_id))
 		{
 			*self = CachedContract::Cached(contract);
@@ -940,8 +940,8 @@ where
 		let result = stack
 			.run(executable, input_data)
 			.map(|_| (address, stack.first_frame.last_frame_output));
-		if let Ok((contract, output)) = &result &&
-			!output.did_revert()
+		if let Ok((contract, output)) = &result
+			&& !output.did_revert()
 		{
 			Contracts::<T>::deposit_event(Event::Instantiated { deployer, contract: *contract });
 		}
@@ -1363,10 +1363,10 @@ where
 			//    account.
 			//  - Only when not delegate calling we are executing in the context of the pre-compile.
 			//    Pre-compiles itself cannot delegate call.
-			if let Some(precompile) = executable.as_precompile() &&
-				precompile.has_contract_info() &&
-				frame.delegate.is_none() &&
-				!<System<T>>::account_exists(account_id)
+			if let Some(precompile) = executable.as_precompile()
+				&& precompile.has_contract_info()
+				&& frame.delegate.is_none()
+				&& !<System<T>>::account_exists(account_id)
 			{
 				// prefix matching pre-compiles cannot have a contract info
 				// hence we only mint once per pre-compile
@@ -1414,8 +1414,8 @@ where
 					// Only keep return data for tracing and for dry runs.
 					// When a dry-run simulates contract deployment, keep the execution result's
 					// data.
-					let data = if crate::tracing::if_tracing(|_| {}).is_none() &&
-						self.exec_config.is_dry_run.is_none()
+					let data = if crate::tracing::if_tracing(|_| {}).is_none()
+						&& self.exec_config.is_dry_run.is_none()
 					{
 						core::mem::replace(&mut output.data, Default::default())
 					} else {

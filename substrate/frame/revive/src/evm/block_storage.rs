@@ -76,8 +76,8 @@ impl EthereumCallResult {
 	) -> Self {
 		let effective_gas_price = effective_gas_price.max(Pallet::<T>::evm_base_fee());
 
-		if let Ok(retval) = &output.result &&
-			retval.did_revert()
+		if let Ok(retval) = &output.result
+			&& retval.did_revert()
 		{
 			output.result = Err(<Error<T>>::ContractReverted.into());
 		}

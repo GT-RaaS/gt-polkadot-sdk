@@ -324,8 +324,8 @@ impl SubscriptionsInfo {
 				// delivery.
 				for subscription in
 					topic_with_fewest[num_topics_to_check - 1].values().filter(|subscription| {
-						subscription.topic_filter.matches(statement) &&
-							already_notified.insert(subscription.seq_id)
+						subscription.topic_filter.matches(statement)
+							&& already_notified.insert(subscription.seq_id)
 					}) {
 					self.notify_subscriber(
 						subscription,

@@ -504,9 +504,10 @@ mod tests {
 		let client = Arc::new(TestClientBuilder::new().build());
 		let store = CandidateStore::<Block>::empty();
 		let parent = client.info().finalized_hash;
-		let (_, next) =
-			store.prepare_install_certificate(parent, certificate_for(parent, 6)).unwrap();
-		store.commit(next);
+		store
+			.prepare_install_tc(parent, certificate_for(parent, 6))
+			.unwrap()
+			.commit(&store);
 		let observed = Arc::new(Mutex::new(None));
 		let inner = RecordingImport { result_is_imported: true, observed: observed.clone() };
 		let importer = FinalizedParentBlockImport::new(client.clone(), inner, store.clone());
@@ -519,7 +520,7 @@ mod tests {
 
 		assert!(matches!(result, ImportResult::Imported(_)));
 		assert_eq!(*observed.lock(), Some((ForkChoiceStrategy::Custom(false), 1)));
-		assert_eq!(store.certified_view(parent), Some(6));
+		assert_eq!(store.tc_view(parent), Some(6));
 		assert_eq!(store.preferred(parent), None);
 	}
 

@@ -47,14 +47,14 @@ pub struct Candidate<Block: BlockT> {
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 pub(crate) struct CertifiedCandidateState<Block: BlockT> {
 	parent_hash: Block::Hash,
-	certified_view: u64,
-	certificate: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+	tc_view: u64,
+	tc: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
 	preferred: Option<Candidate<Block>>,
 }
 
 impl<Block: BlockT> CertifiedCandidateState<Block> {
-	fn new(parent_hash: Block::Hash, certified_view: u64) -> Self {
-		Self { parent_hash, certified_view, certificate: None, preferred: None }
+	fn new(parent_hash: Block::Hash, tc_view: u64) -> Self {
+		Self { parent_hash, tc_view, tc: None, preferred: None }
 	}
 
 	/// Consider a candidate whose verifier marker carries the certificate checked for its view.
@@ -62,28 +62,25 @@ impl<Block: BlockT> CertifiedCandidateState<Block> {
 		&mut self,
 		candidate: Candidate<Block>,
 		verified: bool,
-		certificate: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+		tc: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
 	) -> bool {
 		debug_assert_eq!(self.parent_hash, candidate.parent_hash);
 
-		if !verified || candidate.view < self.certified_view {
+		if !verified || candidate.view < self.tc_view {
 			return false;
 		}
 
-		if candidate.view > self.certified_view {
-			if certificate.as_ref().and_then(TimeoutCertificate::certified_view)
-				!= Some(candidate.view)
-			{
+		if candidate.view > self.tc_view {
+			if tc.as_ref().and_then(TimeoutCertificate::certified_view) != Some(candidate.view) {
 				return false;
 			}
-			self.certified_view = candidate.view;
-			self.certificate = certificate;
+			self.tc_view = candidate.view;
+			self.tc = tc;
 			self.preferred = Some(candidate);
 			return true;
 		}
-		if certificate.as_ref().and_then(TimeoutCertificate::certified_view) == Some(candidate.view)
-		{
-			self.certificate = certificate;
+		if tc.as_ref().and_then(TimeoutCertificate::certified_view) == Some(candidate.view) {
+			self.tc = tc;
 		}
 
 		match &self.preferred {
@@ -95,24 +92,54 @@ impl<Block: BlockT> CertifiedCandidateState<Block> {
 		}
 	}
 
-	fn install_certificate(
-		&mut self,
-		certificate: TimeoutCertificate<Block::Hash, NumberFor<Block>>,
-	) -> bool {
-		let Some(certified_view) = certificate.certified_view() else { return false };
-		if certified_view < self.certified_view
-			|| (certified_view == self.certified_view
-				&& self.certificate.as_ref() == Some(&certificate))
-		{
+	fn install_tc(&mut self, tc: TimeoutCertificate<Block::Hash, NumberFor<Block>>) -> bool {
+		let Some(tc_view) = tc.certified_view() else { return false };
+		if tc_view < self.tc_view || (tc_view == self.tc_view && self.tc.as_ref() == Some(&tc)) {
 			return false;
 		}
 
-		if certified_view > self.certified_view {
-			self.certified_view = certified_view;
+		if tc_view > self.tc_view {
+			self.tc_view = tc_view;
 			self.preferred = None;
 		}
-		self.certificate = Some(certificate);
+		self.tc = Some(tc);
 		true
+	}
+}
+
+/// One coherent read of the timeout-certified state for a finalized parent.
+///
+/// Keeping these fields in one snapshot prevents callers from observing a view, certificate, and
+/// candidate presence that came from different [`CandidateStore`] revisions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidateSnapshot<Block: BlockT> {
+	pub(crate) tc_view: u64,
+	pub(crate) tc: Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>,
+	pub(crate) has_candidate: bool,
+}
+
+/// A timeout-certificate update prepared from one in-memory candidate-state snapshot.
+///
+/// Callers that coordinate with block import must hold [`CandidateStore::import_lock`] from
+/// preparation through persistence and commit. Persisting and committing are intentionally
+/// separate so the timeout worker can recheck finality after the auxiliary write and before
+/// publishing the new state in memory.
+#[must_use = "a prepared timeout-certificate update must be persisted and committed"]
+pub(crate) struct PreparedTcUpdate<Block: BlockT> {
+	state: CertifiedCandidateState<Block>,
+}
+
+impl<Block: BlockT> PreparedTcUpdate<Block> {
+	/// Atomically persist the complete certified-candidate state under its private auxiliary key.
+	pub(crate) fn persist(&self, client: &impl AuxStore) -> sp_blockchain::Result<()> {
+		let encoded = self.state.encode();
+		let insert = (CERTIFIED_CANDIDATE_STATE_KEY, &encoded[..]);
+		client.insert_aux([&insert], [])
+	}
+
+	/// Publish a successfully persisted update to the in-memory store.
+	pub(crate) fn commit(self, store: &CandidateStore<Block>) {
+		store.commit(self.state);
 	}
 }
 
@@ -158,30 +185,35 @@ impl<Block: BlockT> CandidateStore<Block> {
 			.and_then(|state| state.preferred.clone())
 	}
 
-	/// Return the highest certified view for `parent_hash`.
-	pub fn certified_view(&self, parent_hash: Block::Hash) -> Option<u64> {
+	/// Read the certified view, its TC, and candidate presence from one store revision.
+	pub(crate) fn snapshot(&self, parent_hash: Block::Hash) -> Option<CandidateSnapshot<Block>> {
 		self.state
 			.read()
 			.as_ref()
 			.filter(|state| state.parent_hash == parent_hash)
-			.map(|state| state.certified_view)
+			.map(|state| CandidateSnapshot {
+				tc_view: state.tc_view,
+				tc: state.tc.clone(),
+				has_candidate: state.preferred.is_some(),
+			})
+	}
+
+	/// Return the highest timeout certified view for `parent_hash`.
+	pub fn tc_view(&self, parent_hash: Block::Hash) -> Option<u64> {
+		self.snapshot(parent_hash).map(|snapshot| snapshot.tc_view)
 	}
 
 	/// Return the certified view together with the TC required to propose in it.
-	pub fn certified_round(
+	pub fn tc_round(
 		&self,
 		parent_hash: Block::Hash,
 	) -> Option<(u64, Option<TimeoutCertificate<Block::Hash, NumberFor<Block>>>)> {
-		self.state
-			.read()
-			.as_ref()
-			.filter(|state| state.parent_hash == parent_hash)
-			.map(|state| (state.certified_view, state.certificate.clone()))
+		self.snapshot(parent_hash).map(|snapshot| (snapshot.tc_view, snapshot.tc))
 	}
 
 	/// Return whether any candidate is known for `parent_hash`.
 	pub fn has_candidate(&self, parent_hash: Block::Hash) -> bool {
-		self.preferred(parent_hash).is_some()
+		self.snapshot(parent_hash).is_some_and(|snapshot| snapshot.has_candidate)
 	}
 
 	/// Rebuild the certified view and preferred candidate from the finalized head and its children.
@@ -249,17 +281,15 @@ impl<Block: BlockT> CandidateStore<Block> {
 			.state
 			.read()
 			.as_ref()
-			.filter(|state| {
-				state.parent_hash == info.finalized_hash && state.certified_view >= base_view
-			})
+			.filter(|state| state.parent_hash == info.finalized_hash && state.tc_view >= base_view)
 			.cloned()
 		{
 			Some(mut state) => {
 				// Recompute the running minimum from the backend, but preserve only a fully
 				// revalidated bare TC that advanced the floor before any proposal arrived.
-				state.certificate = check_timeout_certificate::<Block>(
-					state.certificate,
-					state.certified_view,
+				state.tc = check_timeout_certificate::<Block>(
+					state.tc,
+					state.tc_view,
 					parent_view,
 					genesis_hash,
 					info.finalized_hash,
@@ -349,29 +379,36 @@ impl<Block: BlockT> CandidateStore<Block> {
 		(next.encode(), is_preferred, next)
 	}
 
-	pub(crate) fn prepare_install_certificate(
+	pub(crate) fn prepare_install_tc(
 		&self,
 		parent_hash: Block::Hash,
-		certificate: TimeoutCertificate<Block::Hash, NumberFor<Block>>,
-	) -> Option<(Vec<u8>, CertifiedCandidateState<Block>)> {
-		let certified_view = certificate.certified_view()?;
-		let next = match self.state.read().as_ref().filter(|state| state.parent_hash == parent_hash)
+		tc: TimeoutCertificate<Block::Hash, NumberFor<Block>>,
+	) -> Option<PreparedTcUpdate<Block>> {
+		let tc_view = tc.certified_view()?;
+		let next = if let Some(state) =
+			self.state.read().as_ref().filter(|state| state.parent_hash == parent_hash)
 		{
-			Some(state) => {
-				let mut next = state.clone();
-				if !next.install_certificate(certificate) {
-					return None;
-				}
-				next
-			},
-			None => {
-				let mut next = CertifiedCandidateState::new(parent_hash, certified_view);
-				next.certificate = Some(certificate);
-				next
-			},
+			let mut next = state.clone();
+			if !next.install_tc(tc) {
+				return None;
+			}
+			next
+		} else {
+			let mut next = CertifiedCandidateState::new(parent_hash, tc_view);
+			next.tc = Some(tc);
+			next
 		};
 
-		Some((next.encode(), next))
+		Some(PreparedTcUpdate { state: next })
+	}
+
+	/// Remove the persisted candidate snapshot without publishing an in-memory replacement.
+	///
+	/// This is used when finality advances after a prepared TC update was written. The caller must
+	/// hold [`Self::import_lock`] so a new-parent candidate cannot be deleted concurrently.
+	pub(crate) fn clear_persisted(&self, client: &impl AuxStore) -> sp_blockchain::Result<()> {
+		let key = CERTIFIED_CANDIDATE_STATE_KEY;
+		client.insert_aux([], [&key])
 	}
 
 	pub(crate) fn commit(&self, state: CertifiedCandidateState<Block>) {
@@ -566,7 +603,7 @@ mod tests {
 				store.commit(next);
 			}
 			assert_eq!(store.preferred(parent).map(|value| value.hash), Some(certified_view.hash),);
-			assert_eq!(store.certified_view(parent), Some(5));
+			assert_eq!(store.tc_view(parent), Some(5));
 		}
 	}
 
@@ -594,7 +631,7 @@ mod tests {
 		store.commit(next);
 
 		assert!(!preferred);
-		assert_eq!(store.certified_view(parent), Some(4));
+		assert_eq!(store.tc_view(parent), Some(4));
 		assert_eq!(store.preferred(parent), None);
 	}
 
@@ -607,7 +644,7 @@ mod tests {
 		store.commit(next);
 
 		assert!(!preferred);
-		assert_eq!(store.certified_view(parent), Some(4));
+		assert_eq!(store.tc_view(parent), Some(4));
 		assert_eq!(store.preferred(parent), None);
 	}
 
@@ -635,10 +672,11 @@ mod tests {
 		let (_, _, next) = store.prepare_insert(old.clone(), 4, true, None);
 		store.commit(next);
 
-		let (_, next) =
-			store.prepare_install_certificate(parent, certificate_for(parent, 5)).unwrap();
-		store.commit(next);
-		assert_eq!(store.certified_view(parent), Some(5));
+		store
+			.prepare_install_tc(parent, certificate_for(parent, 5))
+			.unwrap()
+			.commit(&store);
+		assert_eq!(store.tc_view(parent), Some(5));
 		assert_eq!(store.preferred(parent), None);
 		assert!(!store.has_candidate(parent));
 
@@ -653,6 +691,41 @@ mod tests {
 		assert!(is_preferred);
 		store.commit(next);
 		assert_eq!(store.preferred(parent), Some(current));
+	}
+
+	#[test]
+	fn stale_timeout_certificate_cannot_regress_the_certified_view() {
+		let parent = H256::repeat_byte(1);
+		let store = CandidateStore::<Block>::empty();
+		let high = certificate_for(parent, 7);
+		store.prepare_install_tc(parent, high.clone()).unwrap().commit(&store);
+
+		assert!(store.prepare_install_tc(parent, certificate_for(parent, 5)).is_none());
+		assert_eq!(store.tc_round(parent), Some((7, Some(high))));
+	}
+
+	#[test]
+	fn snapshot_reads_one_coherent_candidate_revision() {
+		let parent = H256::repeat_byte(1);
+		let other_parent = H256::repeat_byte(2);
+		let value = candidate(parent, H256::repeat_byte(3), 4);
+		let store = CandidateStore::<Block>::empty();
+		assert_eq!(store.snapshot(parent), None);
+
+		let (_, _, next) = store.prepare_insert(value, 4, true, None);
+		store.commit(next);
+		assert_eq!(
+			store.snapshot(parent),
+			Some(CandidateSnapshot { tc_view: 4, tc: None, has_candidate: true }),
+		);
+		assert_eq!(store.snapshot(other_parent), None);
+
+		let certificate = certificate_for(parent, 5);
+		store.prepare_install_tc(parent, certificate.clone()).unwrap().commit(&store);
+		assert_eq!(
+			store.snapshot(parent),
+			Some(CandidateSnapshot { tc_view: 5, tc: Some(certificate), has_candidate: false }),
+		);
 	}
 
 	#[test]
@@ -688,7 +761,7 @@ mod tests {
 
 		let after_restart = CandidateStore::<Block>::load(&client).unwrap();
 		assert_eq!(after_restart.preferred(parent), Some(value));
-		assert_eq!(after_restart.certified_view(parent), Some(4));
+		assert_eq!(after_restart.tc_view(parent), Some(4));
 	}
 
 	#[test]
@@ -697,18 +770,18 @@ mod tests {
 		let parent = H256::repeat_byte(1);
 		let store = CandidateStore::<Block>::empty();
 		let certificate = certificate_for(parent, 7);
-		let (encoded, next) =
-			store.prepare_install_certificate(parent, certificate.clone()).unwrap();
-		store.commit(next);
-		let (key, encoded) = certified_candidate_auxiliary(encoded);
-		let encoded = encoded.unwrap();
-		let insert = (&key[..], &encoded[..]);
-		client.insert_aux([&insert], std::iter::empty::<&&[u8]>()).unwrap();
+		let update = store.prepare_install_tc(parent, certificate.clone()).unwrap();
+		update.persist(&client).unwrap();
+		assert_eq!(store.snapshot(parent), None);
+		update.commit(&store);
 
 		let after_restart = CandidateStore::<Block>::load(&client).unwrap();
-		assert_eq!(after_restart.certified_view(parent), Some(7));
-		assert_eq!(after_restart.certified_round(parent), Some((7, Some(certificate))));
+		assert_eq!(after_restart.tc_view(parent), Some(7));
+		assert_eq!(after_restart.tc_round(parent), Some((7, Some(certificate))));
 		assert_eq!(after_restart.preferred(parent), None);
+
+		store.clear_persisted(&client).unwrap();
+		assert_eq!(CandidateStore::<Block>::load(&client).unwrap().snapshot(parent), None);
 	}
 
 	#[test]
@@ -740,10 +813,10 @@ mod tests {
 		client.finalize_block(parent.hash(), None).unwrap();
 
 		let store = CandidateStore::<Block>::empty();
-		let (_, invalid) = store
-			.prepare_install_certificate(parent.hash(), certificate_for(parent.hash(), 1))
-			.unwrap();
-		store.commit(invalid);
+		store
+			.prepare_install_tc(parent.hash(), certificate_for(parent.hash(), 1))
+			.unwrap()
+			.commit(&store);
 
 		let error = store
 			.rebuild_from_chain::<sp_consensus_aura::sr25519::AuthorityPair, _, _>(

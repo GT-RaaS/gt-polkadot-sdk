@@ -5,12 +5,7 @@
 
 //! Finality-aware, view-based block authoring.
 
-use std::{
-	future::Future,
-	marker::PhantomData,
-	sync::Arc,
-	time::{Duration, Instant},
-};
+use std::{future::Future, marker::PhantomData, sync::Arc, time::Instant};
 
 use codec::Codec;
 use futures::future::{select, Either};
@@ -25,10 +20,11 @@ use sp_api::{ApiExt, ProvideRuntimeApi};
 use sp_application_crypto::AppPublic;
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{
-	BlockOrigin, Environment, Error as ConsensusError, ProposeArgs, Proposer, SyncOracle,
+	BlockOrigin, Environment, Error as ConsensusError, Proposal as ConsensusProposal, ProposeArgs,
+	Proposer, SyncOracle,
 };
 use sp_consensus_aura::AuraApi;
-use sp_consensus_grandpa::GrandpaApi;
+use sp_consensus_grandpa::{GrandpaApi, SetId};
 use sp_core::crypto::Pair;
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_keystore::KeystorePtr;
@@ -168,6 +164,413 @@ async fn until<F: Future>(future: F, deadline: Instant) -> Option<F::Output> {
 	}
 }
 
+enum AttemptError {
+	NotLeader,
+	Blocked(String),
+	Failed(String),
+}
+
+struct PreparedView<Block: BlockT, Public> {
+	parent_hash: Block::Hash,
+	set_id: SetId,
+	leader: Public,
+	deadline: Instant,
+}
+
+struct SealedProposal<Block: BlockT> {
+	import_params: BlockImportParams<Block>,
+	post_header: Block::Header,
+	body: Vec<Block::Extrinsic>,
+}
+
+impl<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
+	SdfWorker<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
+where
+	Block: BlockT,
+	Client: ProvideRuntimeApi<Block> + HeaderBackend<Block> + AuxStore + Send + Sync + 'static,
+	Client::Api: AuraApi<Block, P::Public> + GrandpaApi<Block> + ApiExt<Block>,
+	Import: BlockImport<Block> + Send + Sync + 'static,
+	ProposerFactory: Environment<Block> + Send + Sync + 'static,
+	ProposerFactory::Proposer: Proposer<Block> + Send,
+	P: Pair,
+	P::Public: AppPublic + Member,
+	P::Signature: Codec + Member + TryFrom<Vec<u8>>,
+	Oracle: SyncOracle + Send + Sync,
+	Link: JustificationSyncLink<Block> + Send + Sync,
+	CIDP: CreateInherentDataProviders<Block, ()> + Send + Sync + 'static,
+	CIDP::InherentDataProviders: InherentDataProvider + Send,
+	NumberFor<Block>: Ord,
+{
+	fn authoring_set(&self, info: &ViewInfo<Block>) -> Result<SetId, AttemptError> {
+		let parent_hash = info.parent.hash();
+		let set_id = self
+			.parent_is_authorable(&info.parent)
+			.map_err(|error| {
+				AttemptError::Failed(format!(
+					"unable to check the authoring parent for view {}: {error}",
+					info.view,
+				))
+			})?
+			.ok_or_else(|| {
+				AttemptError::Blocked(format!(
+					"parent {parent_hash:?} is no longer authorable in view {}",
+					info.view,
+				))
+			})?;
+		if self.candidates.tc_round(parent_hash)
+			!= Some((info.view, info.timeout_certificate.clone()))
+		{
+			return Err(AttemptError::Blocked(format!(
+				"view {} is no longer canonical on parent {parent_hash:?}",
+				info.view,
+			)));
+		}
+		Ok(set_id)
+	}
+
+	async fn prepare_view(
+		&self,
+		info: &ViewInfo<Block>,
+	) -> Result<PreparedView<Block, P::Public>, AttemptError> {
+		let parent_hash = info.parent.hash();
+		let set_id = self.authoring_set(info)?;
+		let parent_view = if info.parent.number().is_zero() {
+			None
+		} else {
+			Some(self.parent_view(&info.parent).map_err(|error| {
+				AttemptError::Failed(format!("unable to read the finalized parent view: {error}"))
+			})?)
+		};
+		let genesis_hash = self
+			.client
+			.hash(Zero::zero())
+			.map_err(|error| {
+				AttemptError::Failed(format!("unable to read the SDF genesis hash: {error}"))
+			})?
+			.ok_or_else(|| AttemptError::Failed("SDF genesis header is unavailable".into()))?;
+
+		let mut runtime_api = self.client.runtime_api();
+		runtime_api.set_call_context(sp_core::traits::CallContext::Onchain { import: false });
+		let timeout_authorities =
+			runtime_api.grandpa_authorities(parent_hash).map_err(|error| {
+				AttemptError::Failed(format!(
+					"unable to fetch GRANDPA timeout authorities for view {}: {error}",
+					info.view,
+				))
+			})?;
+		let runtime_set_id = runtime_api.current_set_id(parent_hash).map_err(|error| {
+			AttemptError::Failed(format!(
+				"unable to fetch GRANDPA timeout set id for view {}: {error}",
+				info.view,
+			))
+		})?;
+		drop(runtime_api);
+		if runtime_set_id != set_id {
+			return Err(AttemptError::Blocked(format!(
+				"GRANDPA runtime set {runtime_set_id} is not ready voter set {set_id}",
+			)));
+		}
+		digests::check_timeout_certificate::<Block>(
+			info.timeout_certificate.clone(),
+			info.view,
+			parent_view,
+			genesis_hash,
+			parent_hash,
+			*info.parent.number(),
+			set_id,
+			&timeout_authorities,
+		)
+		.map_err(|error| {
+			AttemptError::Failed(format!(
+				"invalid timeout certificate for view {}: {error}",
+				info.view,
+			))
+		})?;
+
+		if self.sync_oracle.is_major_syncing() {
+			return Err(AttemptError::Blocked(format!(
+				"major sync prevents authoring view {}",
+				info.view,
+			)));
+		}
+		let authorities = digests::fetch_authorities::<P::Public, Block, Client>(
+			self.client.as_ref(),
+			parent_hash,
+		)
+		.map_err(|error| {
+			AttemptError::Failed(format!(
+				"unable to fetch authorities for view {}: {error}",
+				info.view,
+			))
+		})?;
+		if authorities.is_empty() {
+			return Err(AttemptError::Failed(format!(
+				"cannot author view {} with no authorities",
+				info.view,
+			)));
+		}
+		if !self.force_authoring && self.sync_oracle.is_offline() && authorities.len() > 1 {
+			return Err(AttemptError::Blocked(
+				format!("network is offline in view {}", info.view,),
+			));
+		}
+		let leader = digests::claim_view::<P>(info.view, &authorities, &self.keystore)
+			.await
+			.ok_or(AttemptError::NotLeader)?;
+
+		telemetry!(
+			self.telemetry;
+			CONSENSUS_DEBUG;
+			"sdf.starting_authorship";
+			"view" => info.view,
+			"parent_hash" => ?parent_hash,
+		);
+		let deadline = Instant::now().checked_add(info.max_duration).ok_or_else(|| {
+			AttemptError::Failed(format!("proposal deadline overflows in view {}", info.view))
+		})?;
+		if info.max_duration.is_zero() {
+			return Err(AttemptError::Failed(format!(
+				"no proposal time remains in view {}",
+				info.view,
+			)));
+		}
+
+		Ok(PreparedView { parent_hash, set_id, leader, deadline })
+	}
+
+	async fn build_proposal(
+		&mut self,
+		info: &ViewInfo<Block>,
+		prepared: &PreparedView<Block, P::Public>,
+	) -> Result<ConsensusProposal<Block>, AttemptError> {
+		let inherent_data_providers = until(
+			self.create_inherent_data_providers
+				.create_inherent_data_providers(prepared.parent_hash, ()),
+			prepared.deadline,
+		)
+		.await
+		.ok_or_else(|| {
+			AttemptError::Failed(format!("creating inherents timed out in view {}", info.view))
+		})?
+		.map_err(|error| {
+			AttemptError::Failed(format!(
+				"unable to create inherent data providers for view {}: {error}",
+				info.view,
+			))
+		})?;
+		let inherent_data =
+			until(inherent_data_providers.create_inherent_data(), prepared.deadline)
+				.await
+				.ok_or_else(|| {
+					AttemptError::Failed(format!(
+						"creating inherent data timed out in view {}",
+						info.view,
+					))
+				})?
+				.map_err(|error| {
+					AttemptError::Failed(format!(
+						"unable to create inherent data for view {}: {error}",
+						info.view,
+					))
+				})?;
+		let proposer = until(self.proposer_factory.init(&info.parent), prepared.deadline)
+			.await
+			.ok_or_else(|| {
+				AttemptError::Failed(format!(
+					"initializing proposer timed out in view {}",
+					info.view,
+				))
+			})?
+			.map_err(|error| {
+				AttemptError::Failed(format!(
+					"unable to initialize proposer for view {}: {error}",
+					info.view,
+				))
+			})?;
+
+		let proposing_duration = prepared.deadline.saturating_duration_since(Instant::now());
+		if proposing_duration.is_zero() {
+			return Err(AttemptError::Failed(format!(
+				"no proposal time remains in view {}",
+				info.view,
+			)));
+		}
+		let mut digest_logs = vec![digests::pre_digest(info.view)];
+		if let Some(certificate) = info.timeout_certificate.clone() {
+			digest_logs.push(digests::timeout_certificate_digest::<Block>(certificate));
+		}
+		let proposal = proposer.propose(ProposeArgs {
+			inherent_data,
+			inherent_digests: sp_runtime::generic::Digest { logs: digest_logs },
+			max_duration: proposing_duration * 98 / 100,
+			block_size_limit: info.block_size_limit,
+			..Default::default()
+		});
+		until(proposal, prepared.deadline)
+			.await
+			.ok_or_else(|| {
+				AttemptError::Failed(format!("proposal timed out in view {}", info.view))
+			})?
+			.map_err(|error| {
+				AttemptError::Failed(format!("proposing failed in view {}: {error}", info.view))
+			})
+	}
+
+	async fn seal_proposal(
+		&self,
+		info: &ViewInfo<Block>,
+		prepared: &PreparedView<Block, P::Public>,
+		proposal: ConsensusProposal<Block>,
+	) -> Result<SealedProposal<Block>, AttemptError> {
+		let import_lock = self.candidates.import_lock.clone();
+		let import_guard = import_lock.lock().await;
+		if Instant::now() >= prepared.deadline {
+			return Err(AttemptError::Failed(format!(
+				"proposal completed after the signing deadline for view {}",
+				info.view,
+			)));
+		}
+		let current_set_id = self.authoring_set(info)?;
+		if current_set_id != prepared.set_id {
+			return Err(AttemptError::Blocked(format!(
+				"voter set changed while proposing view {}",
+				info.view,
+			)));
+		}
+
+		let ConsensusProposal { block, storage_changes } = proposal;
+		let (header, body) = block.deconstruct();
+		if *header.parent_hash() != prepared.parent_hash {
+			return Err(AttemptError::Failed(format!(
+				"proposer returned the wrong parent in view {}",
+				info.view,
+			)));
+		}
+		match digests::find_pre_digest::<Block>(&header) {
+			Ok(view) if view == info.view => {},
+			Ok(view) => {
+				return Err(AttemptError::Failed(format!(
+					"proposer returned view {view} while authoring view {}",
+					info.view,
+				)))
+			},
+			Err(error) => {
+				return Err(AttemptError::Failed(format!(
+					"proposer returned an invalid SDF digest in view {}: {error}",
+					info.view,
+				)))
+			},
+		}
+		match digests::find_timeout_certificate::<Block>(&header) {
+			Ok(certificate) if certificate == info.timeout_certificate => {},
+			Ok(_) => {
+				return Err(AttemptError::Failed(format!(
+					"proposer changed the timeout certificate in view {}",
+					info.view,
+				)))
+			},
+			Err(error) => {
+				return Err(AttemptError::Failed(format!(
+					"proposer returned an invalid timeout digest in view {}: {error}",
+					info.view,
+				)))
+			},
+		}
+
+		let preseal_hash = header.hash();
+		self.proposal_locks
+			.check_and_lock(prepared.set_id, prepared.parent_hash, info.view, preseal_hash)
+			.map_err(|error| {
+				AttemptError::Failed(format!(
+					"refusing to sign proposal in view {}: {error}",
+					info.view,
+				))
+			})?;
+		if Instant::now() >= prepared.deadline {
+			return Err(AttemptError::Failed(format!(
+				"refusing to seal proposal after the deadline for view {}",
+				info.view,
+			)));
+		}
+		let seal = digests::seal::<_, P>(&preseal_hash, &prepared.leader, &self.keystore).map_err(
+			|error| {
+				AttemptError::Failed(format!(
+					"unable to seal proposal in view {}: {error}",
+					info.view,
+				))
+			},
+		)?;
+
+		let mut import_params = BlockImportParams::new(BlockOrigin::Own, header);
+		import_params.insert_intermediate(
+			VERIFIED_CANDIDATE_VIEW_INTERMEDIATE,
+			VerifiedCandidateView::<Block> {
+				view: info.view,
+				timeout_certificate: info.timeout_certificate.clone(),
+			},
+		);
+		import_params.post_digests.push(seal);
+		import_params.body = Some(body.clone());
+		import_params.state_action = StateAction::from(storage_changes);
+		let post_header: Block::Header = import_params.post_header();
+
+		log::info!(
+			target: LOG_TARGET,
+			"🔖 Pre-sealed block #{} for view {}. Hash now {:?}, previously {:?}.",
+			post_header.number(),
+			info.view,
+			post_header.hash(),
+			preseal_hash,
+		);
+		telemetry!(
+			self.telemetry;
+			CONSENSUS_INFO;
+			"sdf.pre_sealed_block";
+			"view" => info.view,
+			"header_num" => ?post_header.number(),
+			"hash_now" => ?post_header.hash(),
+			"hash_previously" => ?preseal_hash,
+		);
+		drop(import_guard);
+
+		Ok(SealedProposal { import_params, post_header, body })
+	}
+
+	async fn import_proposal(
+		&mut self,
+		sealed: SealedProposal<Block>,
+		view: u64,
+	) -> Result<Block, AttemptError> {
+		let SealedProposal { import_params, post_header, body } = sealed;
+		let parent_hash = *post_header.parent_hash();
+		let result = self.block_import.import_block(import_params).await.map_err(|error| {
+			AttemptError::Failed(format!(
+				"error importing block built on {parent_hash:?} in view {view}: {error}",
+			))
+		})?;
+		result.handle_justification(
+			&post_header.hash(),
+			*post_header.number(),
+			&self.justification_sync_link,
+		);
+		match result {
+			ImportResult::Imported(_) | ImportResult::AlreadyInChain => {
+				Ok(Block::new(post_header, body))
+			},
+			other => Err(AttemptError::Failed(format!(
+				"locally authored block in view {view} was not imported: {other:?}",
+			))),
+		}
+	}
+
+	async fn try_on_view(&mut self, info: &ViewInfo<Block>) -> Result<Block, AttemptError> {
+		let prepared = self.prepare_view(info).await?;
+		let proposal = self.build_proposal(info, &prepared).await?;
+		let sealed = self.seal_proposal(info, &prepared, proposal).await?;
+		self.import_proposal(sealed, info.view).await
+	}
+}
+
 #[async_trait::async_trait]
 impl<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP> Worker<Block>
 	for SdfWorker<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
@@ -197,421 +600,15 @@ where
 	}
 
 	async fn on_view(&mut self, info: ViewInfo<Block>) -> WorkerOutcome<Block> {
-		let parent_hash = info.parent.hash();
-		let set_id = match self.parent_is_authorable(&info.parent) {
-			Ok(Some(set_id)) => set_id,
-			Ok(None) => {
-				log::debug!(
-					target: LOG_TARGET,
-					"Skipping view {}: parent {parent_hash:?} is no longer authorable",
-					info.view,
-				);
-				return WorkerOutcome::Blocked;
+		match self.try_on_view(&info).await {
+			Ok(block) => WorkerOutcome::Imported(block),
+			Err(AttemptError::NotLeader) => WorkerOutcome::NotLeader,
+			Err(AttemptError::Blocked(reason)) => {
+				log::debug!(target: LOG_TARGET, "Proposal for view {} blocked: {reason}", info.view);
+				WorkerOutcome::Blocked
 			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to check the authoring parent for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-		if self.candidates.certified_round(parent_hash)
-			!= Some((info.view, info.timeout_certificate.clone()))
-		{
-			log::debug!(
-				target: LOG_TARGET,
-				"Skipping non-canonical view {} on parent {parent_hash:?}",
-				info.view,
-			);
-			return WorkerOutcome::Blocked;
-		}
-
-		let parent_view = if info.parent.number().is_zero() {
-			None
-		} else {
-			match self.parent_view(&info.parent) {
-				Ok(view) => Some(view),
-				Err(error) => {
-					log::warn!(
-						target: LOG_TARGET,
-						"Unable to read the finalized parent view: {error}",
-					);
-					return WorkerOutcome::Failed;
-				},
-			}
-		};
-		let genesis_hash = match self.client.hash(Zero::zero()) {
-			Ok(Some(hash)) => hash,
-			Ok(None) => {
-				log::warn!(target: LOG_TARGET, "Cannot author without the SDF genesis header");
-				return WorkerOutcome::Failed;
-			},
-			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to read the SDF genesis hash: {error}");
-				return WorkerOutcome::Failed;
-			},
-		};
-		let mut runtime_api = self.client.runtime_api();
-		runtime_api.set_call_context(sp_core::traits::CallContext::Onchain { import: false });
-		let timeout_authorities = match runtime_api.grandpa_authorities(parent_hash) {
-			Ok(authorities) => authorities,
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to fetch GRANDPA timeout authorities for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-		let runtime_set_id = match runtime_api.current_set_id(parent_hash) {
-			Ok(set_id) => set_id,
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to fetch GRANDPA timeout set id for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-		drop(runtime_api);
-		if runtime_set_id != set_id {
-			log::debug!(
-				target: LOG_TARGET,
-				"GRANDPA runtime set {runtime_set_id} is not ready voter set {set_id}",
-			);
-			return WorkerOutcome::Blocked;
-		}
-		if let Err(error) = digests::check_timeout_certificate::<Block>(
-			info.timeout_certificate.clone(),
-			info.view,
-			parent_view,
-			genesis_hash,
-			parent_hash,
-			*info.parent.number(),
-			set_id,
-			&timeout_authorities,
-		) {
-			log::warn!(
-				target: LOG_TARGET,
-				"Refusing to author view {} with an invalid timeout certificate: {error}",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-
-		if self.sync_oracle.is_major_syncing() {
-			log::debug!(target: LOG_TARGET, "Skipping view {} during major sync", info.view);
-			return WorkerOutcome::Blocked;
-		}
-
-		let authorities = match digests::fetch_authorities::<P::Public, Block, Client>(
-			self.client.as_ref(),
-			parent_hash,
-		) {
-			Ok(authorities) if !authorities.is_empty() => authorities,
-			Ok(_) => {
-				log::warn!(target: LOG_TARGET, "Cannot author view {} with no authorities", info.view);
-				return WorkerOutcome::Failed;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to fetch authorities for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-
-		if !self.force_authoring && self.sync_oracle.is_offline() && authorities.len() > 1 {
-			log::debug!(
-				target: LOG_TARGET,
-				"Skipping view {} while waiting for the network",
-				info.view,
-			);
-			return WorkerOutcome::Blocked;
-		}
-
-		let Some(leader) = digests::claim_view::<P>(info.view, &authorities, &self.keystore).await
-		else {
-			return WorkerOutcome::NotLeader;
-		};
-		let telemetry = self.telemetry.clone();
-		telemetry!(
-			telemetry;
-			CONSENSUS_DEBUG;
-			"sdf.starting_authorship";
-			"view" => info.view,
-			"parent_hash" => ?parent_hash,
-		);
-
-		if info.max_duration == Duration::ZERO {
-			log::debug!(target: LOG_TARGET, "No proposal time remains in view {}", info.view);
-			return WorkerOutcome::Failed;
-		}
-		let deadline = Instant::now() + info.max_duration;
-
-		let inherent_data_providers = match until(
-			self.create_inherent_data_providers
-				.create_inherent_data_providers(parent_hash, ()),
-			deadline,
-		)
-		.await
-		{
-			Some(Ok(providers)) => providers,
-			Some(Err(error)) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to create inherent data providers for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-			None => {
-				log::warn!(target: LOG_TARGET, "Creating inherents timed out in view {}", info.view);
-				return WorkerOutcome::Failed;
-			},
-		};
-		let inherent_data =
-			match until(inherent_data_providers.create_inherent_data(), deadline).await {
-				Some(Ok(inherent_data)) => inherent_data,
-				Some(Err(error)) => {
-					log::warn!(
-						target: LOG_TARGET,
-						"Unable to create inherent data for view {}: {error}",
-						info.view,
-					);
-					return WorkerOutcome::Failed;
-				},
-				None => {
-					log::warn!(target: LOG_TARGET, "Creating inherents timed out in view {}", info.view);
-					return WorkerOutcome::Failed;
-				},
-			};
-
-		let proposer = match until(self.proposer_factory.init(&info.parent), deadline).await {
-			Some(Ok(proposer)) => proposer,
-			Some(Err(error)) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to initialize proposer for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-			None => {
-				log::warn!(target: LOG_TARGET, "Initializing proposer timed out in view {}", info.view);
-				return WorkerOutcome::Failed;
-			},
-		};
-
-		let proposing_duration = deadline.saturating_duration_since(Instant::now());
-		if proposing_duration.is_zero() {
-			return WorkerOutcome::Failed;
-		}
-		let mut digest_logs = vec![digests::pre_digest(info.view)];
-		if let Some(certificate) = info.timeout_certificate.clone() {
-			digest_logs.push(digests::timeout_certificate_digest::<Block>(certificate));
-		}
-		let proposal = proposer.propose(ProposeArgs {
-			inherent_data,
-			inherent_digests: sp_runtime::generic::Digest { logs: digest_logs },
-			max_duration: proposing_duration * 98 / 100,
-			block_size_limit: info.block_size_limit,
-			..Default::default()
-		});
-		let proposal = match until(proposal, deadline).await {
-			Some(Ok(proposal)) => proposal,
-			Some(Err(error)) => {
-				log::warn!(target: LOG_TARGET, "Proposing failed in view {}: {error}", info.view);
-				return WorkerOutcome::Failed;
-			},
-			None => {
-				log::warn!(target: LOG_TARGET, "Discarding proposal: view {} timed out", info.view);
-				return WorkerOutcome::Failed;
-			},
-		};
-		let import_lock = self.candidates.import_lock.clone();
-		let import_guard = import_lock.lock().await;
-		if Instant::now() >= deadline {
-			log::debug!(
-				target: LOG_TARGET,
-				"Proposal for view {} completed after its signing deadline",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-
-		let current_set_id = match self.parent_is_authorable(&info.parent) {
-			Ok(Some(current_set_id)) if current_set_id == set_id => current_set_id,
-			Ok(_) => {
-				log::debug!(
-					target: LOG_TARGET,
-					"Finalized head, voter set, or candidate changed while proposing view {}; discarding proposal",
-					info.view,
-				);
-				return WorkerOutcome::Blocked;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to recheck view {} proposal parent: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-		if self.candidates.certified_round(parent_hash)
-			!= Some((info.view, info.timeout_certificate.clone()))
-		{
-			log::debug!(
-				target: LOG_TARGET,
-				"View {} changed while proposing; discarding proposal",
-				info.view,
-			);
-			return WorkerOutcome::Blocked;
-		}
-
-		let (header, body) = proposal.block.deconstruct();
-		if *header.parent_hash() != parent_hash {
-			log::warn!(
-				target: LOG_TARGET,
-				"Proposer returned a block for the wrong parent in view {}",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-		match digests::find_pre_digest::<Block>(&header) {
-			Ok(view) if view == info.view => {},
-			Ok(view) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Proposer returned view {view} while authoring view {}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Proposer returned an invalid SDF digest in view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		}
-		match digests::find_timeout_certificate::<Block>(&header) {
-			Ok(certificate) if certificate == info.timeout_certificate => {},
-			Ok(_) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Proposer changed the timeout certificate while authoring view {}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Proposer returned an invalid timeout digest in view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		}
-
-		let preseal_hash = header.hash();
-		if let Err(error) =
-			self.proposal_locks
-				.check_and_lock(current_set_id, parent_hash, info.view, preseal_hash)
-		{
-			log::warn!(
-				target: LOG_TARGET,
-				"Refusing to sign proposal in view {}: {error}",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-		if Instant::now() >= deadline {
-			log::debug!(
-				target: LOG_TARGET,
-				"Refusing to seal proposal after the deadline for view {}",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-
-		let seal = match digests::seal::<_, P>(&preseal_hash, &leader, &self.keystore) {
-			Ok(seal) => seal,
-			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to seal proposal in view {}: {error}", info.view);
-				return WorkerOutcome::Failed;
-			},
-		};
-
-		let mut import_params = BlockImportParams::new(BlockOrigin::Own, header);
-		import_params.insert_intermediate(
-			VERIFIED_CANDIDATE_VIEW_INTERMEDIATE,
-			VerifiedCandidateView::<Block> {
-				view: info.view,
-				timeout_certificate: info.timeout_certificate.clone(),
-			},
-		);
-		import_params.post_digests.push(seal);
-		import_params.body = Some(body.clone());
-		import_params.state_action = StateAction::from(proposal.storage_changes);
-		let post_header: Block::Header = import_params.post_header();
-
-		log::info!(
-			target: LOG_TARGET,
-			"🔖 Pre-sealed block #{} for view {}. Hash now {:?}, previously {:?}.",
-			post_header.number(),
-			info.view,
-			post_header.hash(),
-			preseal_hash,
-		);
-		telemetry!(
-			telemetry;
-			CONSENSUS_INFO;
-			"sdf.pre_sealed_block";
-			"view" => info.view,
-			"header_num" => ?post_header.number(),
-			"hash_now" => ?post_header.hash(),
-			"hash_previously" => ?preseal_hash,
-		);
-		drop(import_guard);
-
-		let result = match self.block_import.import_block(import_params).await {
-			Ok(result) => result,
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Error importing block built on {parent_hash:?} in view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-		result.handle_justification(
-			&post_header.hash(),
-			*post_header.number(),
-			&self.justification_sync_link,
-		);
-
-		match result {
-			ImportResult::Imported(_) | ImportResult::AlreadyInChain => {
-				WorkerOutcome::Imported(Block::new(post_header, body))
-			},
-			other => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Locally authored block in view {} was not imported: {other:?}",
-					info.view,
-				);
+			Err(AttemptError::Failed(reason)) => {
+				log::warn!(target: LOG_TARGET, "Proposal for view {} failed: {reason}", info.view);
 				WorkerOutcome::Failed
 			},
 		}

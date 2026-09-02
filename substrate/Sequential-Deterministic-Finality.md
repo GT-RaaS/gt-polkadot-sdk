@@ -76,7 +76,7 @@ registry，SDF 直接调用 `AuraApi::authorities`，不依赖 Aura client worke
 | [`view_worker.rs`](client/consensus/sdf/src/view_worker.rs) | 驱动本地 view；监听交易、导入、finality 和 TC；deadline 后请求 timeout vote，收到 TC 后才切 view |
 | [`worker.rs`](client/consensus/sdf/src/worker.rs) | 查询 view leader，校验待携带的 TC，执行 finality/voter/candidate 门禁，构块、锁定、签名并导入 proposal |
 | [`timeout.rs`](client/consensus/sdf/src/timeout.rs) | 定义 timeout statement、vote、TC、authority-set commitment，以及 GRANDPA 带权阈值和 ed25519 签名验证 |
-| [`timeout_network.rs`](client/consensus/sdf/src/timeout_network.rs) | 提供独立 SDF gossip/pacemaker；验证和聚合 vote，原子持久化 TC 状态与 CandidateStore，并重播、发布最高 TC |
+| [`timeout_network`](client/consensus/sdf/src/timeout_network.rs) | 提供独立 SDF gossip/pacemaker；验证和聚合内存 vote，将成证 TC 持久化到 CandidateStore，并重播、发布最高 TC |
 | [`digests.rs`](client/consensus/sdf/src/digests.rs) | 定义 SDF view pre-runtime digest、TC consensus digest、seal、leader 查询及 header 验证 |
 | [`import_queue.rs`](client/consensus/sdf/src/import_queue.rs) | 验证 base/high view 规则、TC、对应 leader、seal 和 runtime inherents |
 | [`select_chain.rs`](client/consensus/sdf/src/select_chain.rs) | 为出块只暴露 finalized head；为 GRANDPA 暴露确定性 preferred candidate |
@@ -222,7 +222,7 @@ view/TC，并在保留已持久化 TC floor 的基础上重建 preferred candida
 - SDF 规则位于 native client，不由 Runtime 验证；参与共识的节点必须运行兼容的 SDF client。
 - 当前实现不兼容原有 Aura header。升级到这套链时应使用新的 chain state，或清理旧节点的 base path 后重新启动。
 - Proposal lock 只能防止本地诚实节点重签，不等同于网络级恶意 equivocation 检测与处罚。
-- 本地 timeout vote 与最高 TC 会持久化；重启、新 peer 连接和周期重广播都能恢复当前 parent 的 certified view。部分未成证书的远端票不持久化，可由 authority 重播。
+- 最高 TC 会持久化到 CandidateStore；本地和远端未成证的 timeout vote 都只保存在内存。节点重启后从 TC 恢复 certified view，并在下一次 deadline 重新签名、收集 vote。
 - Timeout 上下文若无法与新的 finalized head 对齐，essential task 会 fail-closed，避免 scheduler 或 GRANDPA 在旧 TC 上下文下继续运行。
 - TC 会让旧 candidate 退出 SDF preferred/freeze 状态，但不会撤销已经发出的 GRANDPA prevote/precommit，也不会改变 GRANDPA round lock。若旧 candidate 与 TC 并发并最终达到 finality，finality 优先；若要求 TC 后绝对禁止旧 candidate 再 finalized，则需要进一步修改 GRANDPA 状态机。
 - 当前 timeout 仅处理“该 view 没有 candidate”的 leader stall。已有 candidate 但 GRANDPA finality 长期停滞时，本地节点不会主动签 TC；支持 finality-stall view change 需要另行定义它与 GRANDPA lock 的联合协议。

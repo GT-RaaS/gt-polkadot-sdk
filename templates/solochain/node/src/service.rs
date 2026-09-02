@@ -139,7 +139,7 @@ pub fn new_full<
 		mut task_manager,
 		import_queue,
 		keystore_container,
-		select_chain,
+		select_chain: _,
 		transaction_pool,
 		other: (block_import, grandpa_link, mut telemetry),
 	} = new_partial(&config)?;
@@ -307,7 +307,6 @@ pub fn new_full<
 		});
 		let sdf = start_view_worker(ViewWorkerParams::new(
 			client.clone(),
-			select_chain,
 			worker,
 			candidates,
 			timeout_handle.clone(),

@@ -24,17 +24,21 @@
 
 mod block_import;
 mod candidate_store;
+mod timeout_network;
 mod digests;
 mod import_queue;
 mod select_chain;
 mod timeout;
-mod timeout_network;
 mod view_worker;
 mod worker;
 
 pub use block_import::{FinalizedParentBlockImport, FinalizedParentImportError};
 pub use candidate_store::{
 	Candidate, CandidateStore, ProposalLockError, ProposalLockOutcome, ProposalLockStore,
+};
+pub use timeout_network::{
+	build_timeout_network, timeout_peers_set_config, timeout_protocol_name,
+	TimeoutCertificateStream, TimeoutHandle, TimeoutNetworkParams, TimeoutRequestError,
 };
 pub use digests::{
 	check_header_timeout_certificate, check_header_view_and_seal, check_timeout_certificate,
@@ -49,10 +53,6 @@ pub use timeout::{
 	verify_timeout_statement, verify_timeout_vote, AuthoritySetHash, CertificateWeight,
 	SignedTimeout, SignedTimeoutVote, TimeoutCertificate, TimeoutContext, TimeoutMessage,
 	TimeoutStatement, TimeoutValidationError, TIMEOUT_DOMAIN,
-};
-pub use timeout_network::{
-	build_timeout_network, timeout_peers_set_config, timeout_protocol_name,
-	TimeoutCertificateStream, TimeoutHandle, TimeoutNetworkParams, TimeoutRequestError,
 };
 pub use view_worker::{start_view_worker, ViewInfo, ViewWorkerParams, Worker, WorkerOutcome};
 pub use worker::{build_sdf_worker, BuildSdfWorkerParams, CandidateRebuilder, SdfWorker};

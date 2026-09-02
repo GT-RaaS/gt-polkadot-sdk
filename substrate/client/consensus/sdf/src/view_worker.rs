@@ -12,7 +12,7 @@ use futures_timer::Delay;
 use sc_client_api::BlockchainEvents;
 use sc_transaction_pool_api::TransactionPool;
 use sp_blockchain::HeaderBackend;
-use sp_consensus::{Error as ConsensusError, SelectChain, SyncOracle};
+use sp_consensus::{Error as ConsensusError, SyncOracle};
 use sp_consensus_grandpa::SetId;
 use sp_runtime::traits::{Block as BlockT, Header as HeaderT, NumberFor, Zero};
 
@@ -72,11 +72,9 @@ pub trait Worker<Block: BlockT>: Send {
 }
 
 /// Parameters for [`start_view_worker`].
-pub struct ViewWorkerParams<Block: BlockT, Client, Select, W, Oracle, Pool> {
+pub struct ViewWorkerParams<Block: BlockT, Client, W, Oracle, Pool> {
 	/// Client used to observe imports and finality.
 	pub client: Arc<Client>,
-	/// Select chain used to obtain the finalized authoring parent.
-	pub select_chain: Select,
 	/// Concrete SDF authoring worker.
 	pub worker: W,
 	/// Certified-view candidate state shared with block import and GRANDPA selection.
@@ -99,13 +97,10 @@ pub struct ViewWorkerParams<Block: BlockT, Client, Select, W, Oracle, Pool> {
 	pub _marker: PhantomData<Block>,
 }
 
-impl<Block: BlockT, Client, Select, W, Oracle, Pool>
-	ViewWorkerParams<Block, Client, Select, W, Oracle, Pool>
-{
+impl<Block: BlockT, Client, W, Oracle, Pool> ViewWorkerParams<Block, Client, W, Oracle, Pool> {
 	/// Construct view worker parameters without a block size limit.
 	pub fn new(
 		client: Arc<Client>,
-		select_chain: Select,
 		worker: W,
 		candidates: CandidateStore<Block>,
 		timeout_handle: TimeoutHandle<Block>,
@@ -116,7 +111,6 @@ impl<Block: BlockT, Client, Select, W, Oracle, Pool>
 	) -> Self {
 		Self {
 			client,
-			select_chain,
 			worker,
 			candidates,
 			timeout_handle,
@@ -137,11 +131,10 @@ impl<Block: BlockT, Client, Select, W, Oracle, Pool>
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum WakeReason<Certificate> {
+enum WakeReason {
 	Transaction,
-	BlockImport,
+	StateChanged,
 	Finality,
-	TimeoutCertificate(Certificate),
 	Deadline,
 	StreamClosed(&'static str),
 }
@@ -157,7 +150,8 @@ async fn wait_for_wakeup<
 	finality_notifications: &mut FinalityNotifications,
 	timeout_notifications: &mut TimeoutNotifications,
 	deadline: std::time::Instant,
-) -> WakeReason<TimeoutNotifications::Item>
+	listen_for_transactions: bool,
+) -> WakeReason
 where
 	TxNotifications: Stream + Unpin,
 	ImportNotifications: Stream + Unpin,
@@ -165,7 +159,14 @@ where
 	TimeoutNotifications: Stream + Unpin,
 {
 	let delay = Delay::new(deadline.saturating_duration_since(std::time::Instant::now())).fuse();
-	let transaction = tx_notifications.next().fuse();
+	let transaction = async {
+		if listen_for_transactions {
+			tx_notifications.next().await
+		} else {
+			futures::future::pending::<Option<TxNotifications::Item>>().await
+		}
+	}
+	.fuse();
 	let block_import = import_notifications.next().fuse();
 	let finality = finality_notifications.next().fuse();
 	let timeout = timeout_notifications.next().fuse();
@@ -178,11 +179,11 @@ where
 			WakeReason::StreamClosed("finality")
 		},
 		certificate = timeout => match certificate {
-			Some(certificate) => WakeReason::TimeoutCertificate(certificate),
+			Some(_) => WakeReason::StateChanged,
 			None => WakeReason::StreamClosed("timeout certificate"),
 		},
 		notification = block_import => if notification.is_some() {
-			WakeReason::BlockImport
+			WakeReason::StateChanged
 		} else {
 			WakeReason::StreamClosed("block import")
 		},
@@ -190,46 +191,6 @@ where
 			WakeReason::Transaction
 		} else {
 			WakeReason::StreamClosed("transaction import")
-		},
-		_ = delay => WakeReason::Deadline,
-	}
-}
-
-async fn wait_for_consensus_wakeup<
-	ImportNotifications,
-	FinalityNotifications,
-	TimeoutNotifications,
->(
-	import_notifications: &mut ImportNotifications,
-	finality_notifications: &mut FinalityNotifications,
-	timeout_notifications: &mut TimeoutNotifications,
-	deadline: std::time::Instant,
-) -> WakeReason<TimeoutNotifications::Item>
-where
-	ImportNotifications: Stream + Unpin,
-	FinalityNotifications: Stream + Unpin,
-	TimeoutNotifications: Stream + Unpin,
-{
-	let delay = Delay::new(deadline.saturating_duration_since(std::time::Instant::now())).fuse();
-	let block_import = import_notifications.next().fuse();
-	let finality = finality_notifications.next().fuse();
-	let timeout = timeout_notifications.next().fuse();
-	futures::pin_mut!(delay, block_import, finality, timeout);
-
-	futures::select_biased! {
-		notification = finality => if notification.is_some() {
-			WakeReason::Finality
-		} else {
-			WakeReason::StreamClosed("finality")
-		},
-		certificate = timeout => match certificate {
-			Some(certificate) => WakeReason::TimeoutCertificate(certificate),
-			None => WakeReason::StreamClosed("timeout certificate"),
-		},
-		notification = block_import => if notification.is_some() {
-			WakeReason::BlockImport
-		} else {
-			WakeReason::StreamClosed("block import")
 		},
 		_ = delay => WakeReason::Deadline,
 	}
@@ -248,10 +209,9 @@ where
 /// closed view. A certificate may therefore unfreeze a scheduler that observed an old proposal.
 /// Candidate import and timeout signing share one lock so an honest node never signs a timeout
 /// after locally accepting a candidate for that view.
-pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
+pub async fn start_view_worker<Block, Client, W, Oracle, Pool>(
 	ViewWorkerParams {
 		client,
-		select_chain,
 		mut worker,
 		candidates,
 		timeout_handle,
@@ -261,11 +221,10 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 		proposal_timeout,
 		block_size_limit,
 		_marker: _,
-	}: ViewWorkerParams<Block, Client, Select, W, Oracle, Pool>,
+	}: ViewWorkerParams<Block, Client, W, Oracle, Pool>,
 ) where
 	Block: BlockT,
 	Client: BlockchainEvents<Block> + HeaderBackend<Block> + Send + Sync + 'static,
-	Select: SelectChain<Block> + Send,
 	W: Worker<Block>,
 	Oracle: SyncOracle + Send,
 	Pool: TransactionPool<Block = Block>,
@@ -288,10 +247,16 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 	}
 
 	'parent: loop {
-		let parent = match select_chain.best_chain().await {
-			Ok(header) => header,
+		let selected_hash = client.info().finalized_hash;
+		let parent = match client.header(selected_hash) {
+			Ok(Some(header)) => header,
+			Ok(None) => {
+				log::warn!(target: LOG_TARGET, "Finalized parent {selected_hash:?} is unavailable");
+				Delay::new(idle_timeout).await;
+				continue;
+			},
 			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to select the finalized parent: {error}");
+				log::warn!(target: LOG_TARGET, "Unable to load finalized parent: {error}");
 				Delay::new(idle_timeout).await;
 				continue;
 			},
@@ -346,13 +311,13 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 			}
 		};
 		let (mut view, mut view_certificate) = candidates
-			.certified_round(parent_hash)
+			.tc_round(parent_hash)
 			.filter(|(view, _)| *view >= base_view)
 			.unwrap_or((base_view, None));
 
 		'view: loop {
 			if let Some((certified_view, certificate)) = candidates
-				.certified_round(parent_hash)
+				.tc_round(parent_hash)
 				.filter(|(certified_view, _)| *certified_view >= view)
 			{
 				if certified_view > view {
@@ -383,7 +348,7 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 					continue 'parent;
 				}
 				if let Some((certified_view, certificate)) = candidates
-					.certified_round(parent_hash)
+					.tc_round(parent_hash)
 					.filter(|(certified_view, _)| *certified_view > view)
 				{
 					view = certified_view;
@@ -391,43 +356,7 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 					continue 'view;
 				}
 
-				if candidates.has_candidate(parent_hash) {
-					log::trace!(
-						target: LOG_TARGET,
-						"Candidate known for {parent_hash:?}; freezing view {view} until finality",
-					);
-					match wait_for_consensus_wakeup(
-						&mut import_notifications,
-						&mut finality_notifications,
-						&mut timeout_notifications,
-						next_timeout_request,
-					)
-					.await
-					{
-						WakeReason::Finality => continue 'parent,
-						WakeReason::TimeoutCertificate(_) => {},
-						WakeReason::BlockImport => {},
-						WakeReason::Deadline => {
-							next_timeout_request =
-								match std::time::Instant::now().checked_add(proposal_timeout) {
-									Some(deadline) => deadline,
-									None => {
-										log::error!(target: LOG_TARGET, "timeout retry exceeds the supported clock range");
-										return;
-									},
-								};
-						},
-						WakeReason::StreamClosed(stream) => {
-							log::error!(target: LOG_TARGET, "{stream} notification stream closed");
-							return;
-						},
-						WakeReason::Transaction => unreachable!(
-							"consensus-only wait never polls transaction notifications; qed",
-						),
-					}
-					continue;
-				}
-
+				let has_candidate = candidates.has_candidate(parent_hash);
 				let now = std::time::Instant::now();
 				if now >= next_timeout_request {
 					next_timeout_request = match now.checked_add(proposal_timeout) {
@@ -438,17 +367,24 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 						},
 					};
 
+					if has_candidate {
+						log::trace!(
+							target: LOG_TARGET,
+							"Candidate known for {parent_hash:?}; keeping view {view} frozen",
+						);
+						continue;
+					}
 					if sync_oracle.is_major_syncing() {
 						log::debug!(target: LOG_TARGET, "Deferring timeout vote during major sync");
 						continue;
 					}
-
 					if client.info().finalized_hash != parent_hash {
 						continue 'parent;
 					}
 					if candidates.has_candidate(parent_hash) {
 						continue;
 					}
+
 					let set_id = match worker.ready_set_for_parent(&parent) {
 						Ok(Some(set_id)) => set_id,
 						Ok(None) => {
@@ -466,10 +402,7 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 							continue;
 						},
 					};
-					match timeout_handle
-						.request_timeout(parent_hash, parent_number, view, set_id)
-						.await
-					{
+					match timeout_handle.request_timeout(parent_hash, view, set_id).await {
 						Ok(()) => log::debug!(
 							target: LOG_TARGET,
 							"Requested weighted timeout vote for view {view}",
@@ -482,8 +415,10 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 					continue;
 				}
 
-				let has_ready_transaction = transaction_pool.ready().next().is_some();
-				if !attempted && (has_ready_transaction || now >= idle_deadline) {
+				let can_attempt = !attempted && !has_candidate;
+				let has_ready_transaction =
+					can_attempt && transaction_pool.ready().next().is_some();
+				if can_attempt && (has_ready_transaction || now >= idle_deadline) {
 					if view > base_view && view_certificate.is_none() {
 						log::warn!(
 							target: LOG_TARGET,
@@ -539,28 +474,21 @@ pub async fn start_view_worker<Block, Client, Select, W, Oracle, Pool>(
 					continue;
 				}
 
-				let wake_reason = if attempted {
-					wait_for_consensus_wakeup(
-						&mut import_notifications,
-						&mut finality_notifications,
-						&mut timeout_notifications,
-						next_timeout_request,
-					)
-					.await
-				} else {
-					wait_for_wakeup(
-						&mut tx_notifications,
-						&mut import_notifications,
-						&mut finality_notifications,
-						&mut timeout_notifications,
-						idle_deadline,
-					)
-					.await
-				};
+				let listen_for_transactions = !attempted && !has_candidate;
+				let wake_deadline =
+					if listen_for_transactions { idle_deadline } else { next_timeout_request };
+				let wake_reason = wait_for_wakeup(
+					&mut tx_notifications,
+					&mut import_notifications,
+					&mut finality_notifications,
+					&mut timeout_notifications,
+					wake_deadline,
+					listen_for_transactions,
+				)
+				.await;
 				match wake_reason {
 					WakeReason::Finality => continue 'parent,
-					WakeReason::TimeoutCertificate(_) => {},
-					WakeReason::Transaction | WakeReason::BlockImport | WakeReason::Deadline => {},
+					WakeReason::Transaction | WakeReason::StateChanged | WakeReason::Deadline => {},
 					WakeReason::StreamClosed(stream) => {
 						log::error!(target: LOG_TARGET, "{stream} notification stream closed");
 						return;
@@ -592,11 +520,31 @@ mod tests {
 					&mut finality,
 					&mut timeouts,
 					std::time::Instant::now() + Duration::from_secs(60),
+					true,
 				)
 				.await,
 				WakeReason::Transaction,
 			);
 		});
+	}
+
+	#[test]
+	fn transaction_notification_is_ignored_after_attempt() {
+		let (tx_sender, mut tx) = mpsc::unbounded::<()>();
+		let (_import_sender, mut imports) = mpsc::unbounded::<()>();
+		let (_finality_sender, mut finality) = mpsc::unbounded::<()>();
+		let (_timeout_sender, mut timeouts) = mpsc::unbounded::<()>();
+		tx_sender.unbounded_send(()).expect("receiver remains alive");
+
+		let reason = futures::executor::block_on(wait_for_wakeup(
+			&mut tx,
+			&mut imports,
+			&mut finality,
+			&mut timeouts,
+			std::time::Instant::now(),
+			false,
+		));
+		assert_eq!(reason, WakeReason::Deadline);
 	}
 
 	#[test]
@@ -612,6 +560,7 @@ mod tests {
 			&mut finality,
 			&mut timeouts,
 			std::time::Instant::now(),
+			true,
 		));
 		assert_eq!(reason, WakeReason::Deadline);
 	}

@@ -161,8 +161,9 @@ following:
   consensus-related topics, such as the [block finalization and
   forks](https://docs.substrate.io/fundamentals/consensus/#finalization-and-forks)
   and other [consensus
-  mechanisms](https://docs.substrate.io/fundamentals/consensus/#default-consensus-models)
-  such as Aura for block authoring and GRANDPA for finality.
+  mechanisms](https://docs.substrate.io/fundamentals/consensus/#default-consensus-models).
+  This template uses SDF for finalized-parent block authoring and GRANDPA for finality; SDF reuses
+  Aura authority keys but does not use Aura slots.
 
 
 ### Runtime

@@ -77,11 +77,25 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 };
 
 mod block_times {
-	/// How long an SDF view waits for a ready transaction before its leader attempts an empty block.
-	pub const IDLE_TIMEOUT: u64 = 500;
+	/// How long the selected SDF leader waits for a ready transaction before producing an empty
+	/// primary block.
+	pub const EMPTY_BLOCK_DELAY: u64 = 500;
 
 	/// Time reserved for constructing a proposal after authoring is triggered.
-	pub const PROPOSAL_TIMEOUT: u64 = IDLE_TIMEOUT * 2 / 3;
+	pub const PROPOSAL_TIMEOUT: u64 = EMPTY_BLOCK_DELAY * 2 / 3;
+
+	/// How long a non-leader authority waits before producing the deterministic backup block.
+	///
+	/// The extra proposal window after the leader's own deadline gives its primary block time to
+	/// propagate before an honest node falls back.
+	pub const BACKUP_DELAY: u64 = EMPTY_BLOCK_DELAY + PROPOSAL_TIMEOUT * 2;
+
+	/// How long GRANDPA waits before voting for a Backup target.
+	///
+	/// This covers the Primary empty-block and construction window, plus one proposal-time
+	/// propagation budget. Keep this independent from `BACKUP_DELAY`: authoring fallback and
+	/// finality voting are separate policies even though their current values are equal.
+	pub const BACKUP_FINALITY_GRACE: u64 = EMPTY_BLOCK_DELAY + PROPOSAL_TIMEOUT + PROPOSAL_TIMEOUT;
 }
 pub use block_times::*;
 

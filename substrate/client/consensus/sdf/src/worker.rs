@@ -3,153 +3,270 @@
 // Copyright (C) GTLab
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Finality-aware, view-based block authoring.
+//! Finality-aware, block-number-based SDF authoring.
 
 use std::{
 	future::Future,
 	marker::PhantomData,
+	ops::Add,
 	sync::Arc,
 	time::{Duration, Instant},
 };
 
-use codec::Codec;
+use codec::{Codec, Decode, Encode};
 use futures::future::{select, Either};
 use futures_timer::Delay;
-use sc_client_api::backend::AuxStore;
+use parking_lot::Mutex;
+use sc_block_builder::BlockBuilderBuilder;
+use sc_client_api::{backend::AuxStore, Backend as ClientBackend};
 use sc_consensus::{
 	BlockImport, BlockImportParams, ImportResult, JustificationSyncLink, StateAction,
 };
-use sc_consensus_grandpa::SharedVoterReady;
 use sc_telemetry::{telemetry, TelemetryHandle, CONSENSUS_DEBUG, CONSENSUS_INFO};
-use sp_api::{ApiExt, ProvideRuntimeApi};
-use sp_application_crypto::AppPublic;
+use sp_api::{ApiExt, CallApiAt, ProvideRuntimeApi};
+use sp_application_crypto::{AppCrypto, AppPublic};
 use sp_blockchain::HeaderBackend;
 use sp_consensus::{
 	BlockOrigin, Environment, Error as ConsensusError, ProposeArgs, Proposer, SyncOracle,
 };
 use sp_consensus_aura::AuraApi;
-use sp_core::crypto::Pair;
+use sp_core::crypto::{ByteArray, Pair};
 use sp_inherents::{CreateInherentDataProviders, InherentDataProvider};
 use sp_keystore::KeystorePtr;
-use sp_runtime::traits::{Block as BlockT, Header as HeaderT, Member, NumberFor};
+use sp_runtime::{
+	traits::{Block as BlockT, Header as HeaderT, Member, NumberFor, One},
+	Digest,
+};
 
 use crate::{
-	digests,
-	view_worker::{ViewInfo, Worker, WorkerOutcome},
-	CandidateStore, ProposalLockStore,
+	block_worker::{BlockInfo, Worker, WorkerOutcome},
+	digests::{self, ProposalKind},
 };
 
 const LOG_TARGET: &str = "sdf::worker";
+const PROPOSAL_LOCK_PREFIX: &[u8] = b"sdf/proposal-lock/v3/";
 
-/// Rebuilds the candidate snapshot from the current finalized head and its direct children.
-pub type CandidateRebuilder = Arc<dyn Fn() -> sp_blockchain::Result<()> + Send + Sync>;
+/// Result of checking a persistent local proposal lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalLockOutcome {
+	/// The proposal hash was persisted for the first time.
+	Locked,
+	/// The same proposal was already persisted and may safely be retransmitted.
+	AlreadyLocked,
+}
+
+/// Error returned when checking or writing a local proposal lock.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposalLockError<Block: BlockT> {
+	/// The authority has already committed to another proposal at this block number.
+	#[error("proposal equivocation prevented: locked {locked:?}, attempted {attempted:?}")]
+	Conflict {
+		/// Previously persisted proposal hash.
+		locked: Block::Hash,
+		/// Newly attempted proposal hash.
+		attempted: Block::Hash,
+	},
+	/// Auxiliary database failure.
+	#[error(transparent)]
+	Backend(#[from] sp_blockchain::Error),
+	/// A persisted lock could not be decoded.
+	#[error("failed to decode proposal lock: {0}")]
+	Decode(codec::Error),
+}
+
+/// Persistent protection against signing two SDF primary proposals at one block number.
+pub struct ProposalLockStore<Block: BlockT, Client> {
+	client: Arc<Client>,
+	serialize: Mutex<()>,
+	_marker: PhantomData<Block>,
+}
+
+impl<Block: BlockT, Client> ProposalLockStore<Block, Client> {
+	/// Create a proposal lock store backed by the client's auxiliary database.
+	pub fn new(client: Arc<Client>) -> Self {
+		Self { client, serialize: Mutex::new(()), _marker: PhantomData }
+	}
+}
+
+impl<Block, Client> ProposalLockStore<Block, Client>
+where
+	Block: BlockT,
+	Client: AuxStore,
+{
+	/// Persist the pre-seal `proposal_hash` before signing it.
+	///
+	/// Repeating the same hash is permitted; attempting another hash for the same finalized parent
+	/// and block number is rejected, including across GRANDPA authority-set changes.
+	pub fn check_and_lock(
+		&self,
+		parent_hash: Block::Hash,
+		block_number: NumberFor<Block>,
+		proposal_hash: Block::Hash,
+	) -> Result<ProposalLockOutcome, ProposalLockError<Block>> {
+		let _guard = self.serialize.lock();
+		let mut key = PROPOSAL_LOCK_PREFIX.to_vec();
+		key.extend((parent_hash, block_number).encode());
+
+		if let Some(encoded) = self.client.get_aux(&key)? {
+			let locked =
+				Block::Hash::decode(&mut &encoded[..]).map_err(ProposalLockError::Decode)?;
+			return if locked == proposal_hash {
+				Ok(ProposalLockOutcome::AlreadyLocked)
+			} else {
+				Err(ProposalLockError::Conflict { locked, attempted: proposal_hash })
+			};
+		}
+
+		let encoded = proposal_hash.encode();
+		let insert = (&key[..], &encoded[..]);
+		self.client.insert_aux([&insert], [])?;
+		Ok(ProposalLockOutcome::Locked)
+	}
+}
+
+fn has_proposal_kind<Block, Chain>(
+	chain: &Chain,
+	parent_hash: Block::Hash,
+	kind: ProposalKind,
+) -> sp_blockchain::Result<bool>
+where
+	Block: BlockT,
+	Chain: sp_blockchain::Backend<Block>,
+	NumberFor<Block>: Add<Output = NumberFor<Block>> + One,
+{
+	let parent = chain.header(parent_hash)?.ok_or_else(|| {
+		sp_blockchain::Error::UnknownBlock(format!("missing SDF proposal parent {parent_hash:?}"))
+	})?;
+	let block_number = *parent.number() + One::one();
+
+	for hash in chain.children(parent_hash)? {
+		let Some(header) = chain.header(hash)? else { continue };
+		if *header.parent_hash() != parent_hash || *header.number() != block_number {
+			continue;
+		}
+
+		let proposal_kind = digests::find_pre_digest::<Block>(&header).map_err(|error| {
+			sp_blockchain::Error::Backend(format!(
+				"failed to read SDF proposal {hash:?}: {error:?}",
+			))
+		})?;
+		if proposal_kind == kind {
+			return Ok(true);
+		}
+	}
+
+	Ok(false)
+}
 
 /// Parameters used to construct an [`SdfWorker`].
-pub struct BuildSdfWorkerParams<Block: BlockT, Client, Import, ProposerFactory, Oracle, Link, CIDP>
-{
-	/// Client used for chain-state and Aura authority queries.
+pub struct BuildSdfWorkerParams<
+	Block: BlockT,
+	Client,
+	Backend,
+	Import,
+	ProposerFactory,
+	Oracle,
+	Link,
+	CIDP,
+> {
+	/// Client used for chain state, runtime APIs and local proposal locks.
 	pub client: Arc<Client>,
+	/// Backend used as the authoritative source of imported sibling proposals.
+	pub backend: Arc<Backend>,
 	/// Finalized-parent block importer used for locally authored blocks.
 	pub block_import: Import,
-	/// Factory used to create a proposer on the finalized parent.
+	/// Factory used to create a transaction-aware primary proposer.
 	pub proposer_factory: ProposerFactory,
-	/// Creates the inherent data providers required by the runtime.
+	/// Creates inherent data providers for either a primary or backup proposal.
 	pub create_inherent_data_providers: CIDP,
-	/// Keystore containing this node's Aura authority key.
+	/// Keystore containing this node's Aura-compatible authority key.
 	pub keystore: KeystorePtr,
 	/// Sync status used to suppress unsafe or wasteful authoring attempts.
 	pub sync_oracle: Oracle,
 	/// Link used to request or clear justifications after importing a block.
 	pub justification_sync_link: Link,
-	/// Whether authoring is allowed while the node considers itself offline.
-	pub force_authoring: bool,
-	/// Candidate state shared with block import and deterministic selection.
-	pub candidates: CandidateStore<Block>,
-	/// Recovers candidates that entered the database through historical synchronization.
-	pub candidate_rebuilder: CandidateRebuilder,
-	/// Persistent guard against signing two proposals in one view.
+	/// Persistent guard against signing two primary proposals at one block number.
 	pub proposal_locks: Arc<ProposalLockStore<Block, Client>>,
-	/// Readiness barrier exported by the running GRANDPA voter.
-	pub voter_ready: SharedVoterReady<Block>,
 	/// Optional consensus telemetry handle.
 	pub telemetry: Option<TelemetryHandle>,
 }
 
 /// A concrete SDF authoring worker.
 ///
-/// Aura's runtime authority list and application key are retained as the identity source, but
-/// leader selection, proposal digests and seals are driven by the SDF view rather than a wall-clock
-/// slot.
-pub struct SdfWorker<Block: BlockT, Client, Import, ProposerFactory, Pair, Oracle, Link, CIDP> {
+/// Aura's runtime authority list and application key remain the identity source. SDF selects the
+/// primary author from the block number and lets every other local authority build the single,
+/// deterministic backup proposal.
+pub struct SdfWorker<
+	Block: BlockT,
+	Client,
+	Backend,
+	Import,
+	ProposerFactory,
+	Pair,
+	Oracle,
+	Link,
+	CIDP,
+> {
 	client: Arc<Client>,
+	backend: Arc<Backend>,
 	block_import: Import,
 	proposer_factory: ProposerFactory,
 	create_inherent_data_providers: CIDP,
 	keystore: KeystorePtr,
 	sync_oracle: Oracle,
 	justification_sync_link: Link,
-	force_authoring: bool,
-	candidates: CandidateStore<Block>,
-	candidate_rebuilder: CandidateRebuilder,
 	proposal_locks: Arc<ProposalLockStore<Block, Client>>,
-	voter_ready: SharedVoterReady<Block>,
 	telemetry: Option<TelemetryHandle>,
 	_marker: PhantomData<fn() -> Pair>,
 }
 
-/// Build a view-based SDF authoring worker.
-pub fn build_sdf_worker<P, Block: BlockT, Client, Import, ProposerFactory, Oracle, Link, CIDP>(
-	params: BuildSdfWorkerParams<Block, Client, Import, ProposerFactory, Oracle, Link, CIDP>,
-) -> SdfWorker<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP> {
+/// Build a block-number-based SDF authoring worker.
+pub fn build_sdf_worker<
+	P,
+	Block: BlockT,
+	Client,
+	Backend,
+	Import,
+	ProposerFactory,
+	Oracle,
+	Link,
+	CIDP,
+>(
+	params: BuildSdfWorkerParams<
+		Block,
+		Client,
+		Backend,
+		Import,
+		ProposerFactory,
+		Oracle,
+		Link,
+		CIDP,
+	>,
+) -> SdfWorker<Block, Client, Backend, Import, ProposerFactory, P, Oracle, Link, CIDP> {
 	SdfWorker {
 		client: params.client,
+		backend: params.backend,
 		block_import: params.block_import,
 		proposer_factory: params.proposer_factory,
 		create_inherent_data_providers: params.create_inherent_data_providers,
 		keystore: params.keystore,
 		sync_oracle: params.sync_oracle,
 		justification_sync_link: params.justification_sync_link,
-		force_authoring: params.force_authoring,
-		candidates: params.candidates,
-		candidate_rebuilder: params.candidate_rebuilder,
 		proposal_locks: params.proposal_locks,
-		voter_ready: params.voter_ready,
 		telemetry: params.telemetry,
 		_marker: PhantomData,
 	}
 }
 
-impl<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
-	SdfWorker<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
+impl<Block, Client, Backend, Import, ProposerFactory, P, Oracle, Link, CIDP>
+	SdfWorker<Block, Client, Backend, Import, ProposerFactory, P, Oracle, Link, CIDP>
 where
 	Block: BlockT,
 	Client: HeaderBackend<Block>,
-	NumberFor<Block>: Ord,
 {
-	fn ready_set_for_parent(&self, parent: &Block::Header) -> Result<Option<u64>, ConsensusError> {
+	fn parent_is_finalized(&self, parent: &Block::Header) -> bool {
 		let info = self.client.info();
-		if parent.hash() != info.finalized_hash || *parent.number() != info.finalized_number {
-			return Ok(None);
-		}
-
-		let Some(ready) = self.voter_ready.state() else { return Ok(None) };
-		if ready.base_number > info.finalized_number {
-			return Ok(None);
-		}
-
-		match self
-			.client
-			.hash(ready.base_number)
-			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
-		{
-			Some(hash) if hash == ready.base_hash => Ok(Some(ready.set_id)),
-			_ => Ok(None),
-		}
-	}
-
-	fn parent_is_authorable(&self, parent: &Block::Header) -> Result<Option<u64>, ConsensusError> {
-		let set_id = self.ready_set_for_parent(parent)?;
-		Ok(set_id.filter(|_| !self.candidates.has_candidate(parent.hash())))
+		parent.hash() == info.finalized_hash && *parent.number() == info.finalized_number
 	}
 }
 
@@ -167,12 +284,19 @@ async fn until<F: Future>(future: F, deadline: Instant) -> Option<F::Output> {
 }
 
 #[async_trait::async_trait]
-impl<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP> Worker<Block>
-	for SdfWorker<Block, Client, Import, ProposerFactory, P, Oracle, Link, CIDP>
+impl<Block, Client, Backend, Import, ProposerFactory, P, Oracle, Link, CIDP> Worker<Block>
+	for SdfWorker<Block, Client, Backend, Import, ProposerFactory, P, Oracle, Link, CIDP>
 where
 	Block: BlockT,
-	Client: ProvideRuntimeApi<Block> + HeaderBackend<Block> + AuxStore + Send + Sync + 'static,
-	Client::Api: AuraApi<Block, P::Public> + ApiExt<Block>,
+	Client: ProvideRuntimeApi<Block>
+		+ CallApiAt<Block>
+		+ HeaderBackend<Block>
+		+ AuxStore
+		+ Send
+		+ Sync
+		+ 'static,
+	Client::Api: AuraApi<Block, P::Public> + sp_block_builder::BlockBuilder<Block> + ApiExt<Block>,
+	Backend: ClientBackend<Block> + 'static,
 	Import: BlockImport<Block> + Send + Sync + 'static,
 	ProposerFactory: Environment<Block> + Send + Sync + 'static,
 	ProposerFactory::Proposer: Proposer<Block> + Send,
@@ -181,43 +305,62 @@ where
 	P::Signature: Codec + Member + TryFrom<Vec<u8>>,
 	Oracle: SyncOracle + Send + Sync,
 	Link: JustificationSyncLink<Block> + Send + Sync,
-	CIDP: CreateInherentDataProviders<Block, ()> + Send + Sync + 'static,
+	CIDP: CreateInherentDataProviders<Block, ProposalKind> + Send + Sync + 'static,
 	CIDP::InherentDataProviders: InherentDataProvider + Send,
-	NumberFor<Block>: Ord,
+	NumberFor<Block>: Add<Output = NumberFor<Block>> + One + Ord + TryInto<u64>,
 {
-	async fn refresh_candidates(&mut self) -> Result<(), ConsensusError> {
-		let _import_guard = self.candidates.import_lock.lock().await;
-		(self.candidate_rebuilder)().map_err(|error| {
-			ConsensusError::ChainLookup(format!(
-				"unable to rebuild SDF candidates from the finalized head: {error}",
-			))
-		})
+	fn local_proposal_kind(
+		&self,
+		parent: &Block::Header,
+		block_number: NumberFor<Block>,
+	) -> Result<Option<ProposalKind>, ConsensusError> {
+		let authorities = digests::fetch_authorities::<P::Public, Block, Client>(
+			self.client.as_ref(),
+			parent.hash(),
+		)?;
+		if authorities.is_empty() {
+			return Err(ConsensusError::InvalidAuthoritiesSet);
+		}
+
+		let Some(leader) = digests::block_author(block_number, &authorities) else {
+			return Err(ConsensusError::InvalidAuthoritiesSet);
+		};
+		if self.keystore.has_keys(&[(leader.to_raw_vec(), <P::Public as AppCrypto>::ID)]) {
+			return Ok(Some(ProposalKind::Primary));
+		}
+
+		Ok(authorities
+			.iter()
+			.any(|authority| {
+				self.keystore
+					.has_keys(&[(authority.to_raw_vec(), <P::Public as AppCrypto>::ID)])
+			})
+			.then_some(ProposalKind::Backup))
 	}
 
-	async fn on_view(&mut self, info: ViewInfo<Block>) -> WorkerOutcome<Block> {
+	fn has_proposal_kind(
+		&self,
+		parent_hash: Block::Hash,
+		kind: ProposalKind,
+	) -> Result<bool, ConsensusError> {
+		has_proposal_kind::<Block, _>(self.backend.blockchain(), parent_hash, kind)
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))
+	}
+
+	async fn on_block(&mut self, info: BlockInfo<Block>) -> WorkerOutcome<Block> {
 		let parent_hash = info.parent.hash();
-		let set_id = match self.parent_is_authorable(&info.parent) {
-			Ok(Some(set_id)) => set_id,
-			Ok(None) => {
-				log::debug!(
-					target: LOG_TARGET,
-					"Skipping view {}: parent {parent_hash:?} is no longer authorable",
-					info.view,
-				);
-				return WorkerOutcome::Blocked;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to check the authoring parent for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
+		let block_number = info.block_number;
+		let kind = info.kind;
+		if !self.parent_is_finalized(&info.parent) {
+			log::debug!(
+				target: LOG_TARGET,
+				"Skipping {kind:?} proposal #{block_number:?}: parent {parent_hash:?} is no longer finalized",
+			);
+			return WorkerOutcome::Blocked;
+		}
 
 		if self.sync_oracle.is_major_syncing() {
-			log::debug!(target: LOG_TARGET, "Skipping view {} during major sync", info.view);
+			log::debug!(target: LOG_TARGET, "Skipping proposal #{block_number:?} during major sync");
 			return WorkerOutcome::Blocked;
 		}
 
@@ -227,50 +370,75 @@ where
 		) {
 			Ok(authorities) if !authorities.is_empty() => authorities,
 			Ok(_) => {
-				log::warn!(target: LOG_TARGET, "Cannot author view {} with no authorities", info.view);
+				log::warn!(target: LOG_TARGET, "Cannot author block #{block_number:?} with no authorities");
 				return WorkerOutcome::Failed;
 			},
 			Err(error) => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Unable to fetch authorities for view {}: {error}",
-					info.view,
+					"Unable to fetch authorities for block #{block_number:?}: {error}",
 				);
 				return WorkerOutcome::Failed;
 			},
 		};
 
-		if !self.force_authoring && self.sync_oracle.is_offline() && authorities.len() > 1 {
+		let local_kind = match self.local_proposal_kind(&info.parent, block_number) {
+			Ok(local_kind) => local_kind,
+			Err(error) => {
+				log::warn!(
+					target: LOG_TARGET,
+					"Unable to determine local role for block #{block_number:?}: {error}",
+				);
+				return WorkerOutcome::Failed;
+			},
+		};
+		if local_kind != Some(kind) {
 			log::debug!(
 				target: LOG_TARGET,
-				"Skipping view {} while waiting for the network",
-				info.view,
+				"Local authority role changed while scheduling block #{block_number:?}",
 			);
 			return WorkerOutcome::Blocked;
 		}
 
-		let Some(leader) = digests::claim_view::<P>(info.view, &authorities, &self.keystore).await
-		else {
-			return WorkerOutcome::NotLeader;
+		let already_known = match self.has_proposal_kind(parent_hash, ProposalKind::Primary) {
+			Ok(true) => true,
+			Ok(false) if kind == ProposalKind::Backup => {
+				match self.has_proposal_kind(parent_hash, ProposalKind::Backup) {
+					Ok(known) => known,
+					Err(error) => {
+						log::warn!(target: LOG_TARGET, "Unable to inspect backup proposals: {error}");
+						return WorkerOutcome::Failed;
+					},
+				}
+			},
+			Ok(false) => false,
+			Err(error) => {
+				log::warn!(target: LOG_TARGET, "Unable to inspect primary proposals: {error}");
+				return WorkerOutcome::Failed;
+			},
 		};
+		if already_known {
+			return WorkerOutcome::Blocked;
+		}
+
+		if info.max_duration == Duration::ZERO {
+			log::debug!(target: LOG_TARGET, "No proposal time remains for block #{block_number:?}");
+			return WorkerOutcome::Failed;
+		}
+		let deadline = Instant::now() + info.max_duration;
 		let telemetry = self.telemetry.clone();
 		telemetry!(
 			telemetry;
 			CONSENSUS_DEBUG;
 			"sdf.starting_authorship";
-			"view" => info.view,
+			"block_number" => ?block_number,
+			"kind" => ?kind,
 			"parent_hash" => ?parent_hash,
 		);
 
-		if info.max_duration == Duration::ZERO {
-			log::debug!(target: LOG_TARGET, "No proposal time remains in view {}", info.view);
-			return WorkerOutcome::Failed;
-		}
-		let deadline = Instant::now() + info.max_duration;
-
 		let inherent_data_providers = match until(
 			self.create_inherent_data_providers
-				.create_inherent_data_providers(parent_hash, ()),
+				.create_inherent_data_providers(parent_hash, kind),
 			deadline,
 		)
 		.await
@@ -279,13 +447,12 @@ where
 			Some(Err(error)) => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Unable to create inherent data providers for view {}: {error}",
-					info.view,
+					"Unable to create inherent providers for block #{block_number:?}: {error}",
 				);
 				return WorkerOutcome::Failed;
 			},
 			None => {
-				log::warn!(target: LOG_TARGET, "Creating inherents timed out in view {}", info.view);
+				log::warn!(target: LOG_TARGET, "Creating inherents timed out for block #{block_number:?}");
 				return WorkerOutcome::Failed;
 			},
 		};
@@ -295,150 +462,207 @@ where
 				Some(Err(error)) => {
 					log::warn!(
 						target: LOG_TARGET,
-						"Unable to create inherent data for view {}: {error}",
-						info.view,
+						"Unable to create inherent data for block #{block_number:?}: {error}",
 					);
 					return WorkerOutcome::Failed;
 				},
 				None => {
-					log::warn!(target: LOG_TARGET, "Creating inherents timed out in view {}", info.view);
+					log::warn!(target: LOG_TARGET, "Creating inherents timed out for block #{block_number:?}");
 					return WorkerOutcome::Failed;
 				},
 			};
 
-		let proposer = match until(self.proposer_factory.init(&info.parent), deadline).await {
-			Some(Ok(proposer)) => proposer,
-			Some(Err(error)) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to initialize proposer for view {}: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
+		let inherent_digests = Digest { logs: vec![digests::pre_digest(kind)] };
+		let (header, body, storage_changes) = match kind {
+			ProposalKind::Primary => {
+				let proposer = match until(self.proposer_factory.init(&info.parent), deadline).await
+				{
+					Some(Ok(proposer)) => proposer,
+					Some(Err(error)) => {
+						log::warn!(
+							target: LOG_TARGET,
+							"Unable to initialize proposer for block #{block_number:?}: {error}",
+						);
+						return WorkerOutcome::Failed;
+					},
+					None => {
+						log::warn!(target: LOG_TARGET, "Initializing proposer timed out for block #{block_number:?}");
+						return WorkerOutcome::Failed;
+					},
+				};
+
+				let proposing_duration = deadline.saturating_duration_since(Instant::now());
+				if proposing_duration.is_zero() {
+					return WorkerOutcome::Failed;
+				}
+				let proposal = proposer.propose(ProposeArgs {
+					inherent_data,
+					inherent_digests,
+					max_duration: proposing_duration * 98 / 100,
+					block_size_limit: info.block_size_limit,
+					..Default::default()
+				});
+				let proposal = match until(proposal, deadline).await {
+					Some(Ok(proposal)) => proposal,
+					Some(Err(error)) => {
+						log::warn!(target: LOG_TARGET, "Proposing block #{block_number:?} failed: {error}");
+						return WorkerOutcome::Failed;
+					},
+					None => {
+						log::warn!(target: LOG_TARGET, "Discarding proposal #{block_number:?}: timed out");
+						return WorkerOutcome::Failed;
+					},
+				};
+				let (header, body) = proposal.block.deconstruct();
+				(header, body, proposal.storage_changes)
 			},
-			None => {
-				log::warn!(target: LOG_TARGET, "Initializing proposer timed out in view {}", info.view);
-				return WorkerOutcome::Failed;
+			ProposalKind::Backup => {
+				let mut builder = match BlockBuilderBuilder::new(self.client.as_ref())
+					.on_parent_block(parent_hash)
+					.with_parent_block_number(*info.parent.number())
+					.with_inherent_digests(inherent_digests)
+					.build()
+				{
+					Ok(builder) => builder,
+					Err(error) => {
+						log::warn!(target: LOG_TARGET, "Unable to initialize backup builder: {error}");
+						return WorkerOutcome::Failed;
+					},
+				};
+				let inherents = match builder.create_inherents(inherent_data) {
+					Ok(inherents) => inherents,
+					Err(error) => {
+						log::warn!(target: LOG_TARGET, "Unable to create backup inherents: {error}");
+						return WorkerOutcome::Failed;
+					},
+				};
+				for inherent in inherents {
+					if let Err(error) = builder.push(inherent) {
+						log::warn!(target: LOG_TARGET, "Unable to apply backup inherent: {error}");
+						return WorkerOutcome::Failed;
+					}
+				}
+				let block = match builder.build() {
+					Ok(block) => block,
+					Err(error) => {
+						log::warn!(target: LOG_TARGET, "Unable to finalize backup block: {error}");
+						return WorkerOutcome::Failed;
+					},
+				};
+				let (block, storage_changes) = block.into_inner();
+				let (header, body) = block.deconstruct();
+				(header, body, storage_changes)
 			},
 		};
 
-		let proposing_duration = deadline.saturating_duration_since(Instant::now());
-		if proposing_duration.is_zero() {
-			return WorkerOutcome::Failed;
-		}
-		let proposal = proposer.propose(ProposeArgs {
-			inherent_data,
-			inherent_digests: sp_runtime::generic::Digest {
-				logs: vec![digests::pre_digest(info.view)],
-			},
-			max_duration: proposing_duration * 98 / 100,
-			block_size_limit: info.block_size_limit,
-			..Default::default()
-		});
-		let proposal = match until(proposal, deadline).await {
-			Some(Ok(proposal)) => proposal,
-			Some(Err(error)) => {
-				log::warn!(target: LOG_TARGET, "Proposing failed in view {}: {error}", info.view);
-				return WorkerOutcome::Failed;
-			},
-			None => {
-				log::warn!(target: LOG_TARGET, "Discarding proposal: view {} timed out", info.view);
-				return WorkerOutcome::Failed;
-			},
-		};
-
-		let current_set_id = match self.parent_is_authorable(&info.parent) {
-			Ok(Some(current_set_id)) if current_set_id == set_id => current_set_id,
-			Ok(_) => {
-				log::debug!(
-					target: LOG_TARGET,
-					"Finalized head, voter set, or candidate changed while proposing view {}; discarding proposal",
-					info.view,
-				);
-				return WorkerOutcome::Blocked;
-			},
-			Err(error) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Unable to recheck view {} proposal parent: {error}",
-					info.view,
-				);
-				return WorkerOutcome::Failed;
-			},
-		};
-
-		let (header, body) = proposal.block.deconstruct();
-		if *header.parent_hash() != parent_hash {
+		if *header.parent_hash() != parent_hash || *header.number() != block_number {
 			log::warn!(
 				target: LOG_TARGET,
-				"Proposer returned a block for the wrong parent in view {}",
-				info.view,
+				"Builder returned a block with the wrong parent or number for #{block_number:?}",
 			);
 			return WorkerOutcome::Failed;
 		}
 		match digests::find_pre_digest::<Block>(&header) {
-			Ok(view) if view == info.view => {},
-			Ok(view) => {
+			Ok(header_kind) if header_kind == kind => {},
+			Ok(header_kind) => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Proposer returned view {view} while authoring view {}",
-					info.view,
+					"Builder returned {header_kind:?} while authoring {kind:?} block #{block_number:?}",
 				);
 				return WorkerOutcome::Failed;
 			},
 			Err(error) => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Proposer returned an invalid SDF digest in view {}: {error}",
-					info.view,
+					"Builder returned an invalid SDF digest for block #{block_number:?}: {error}",
 				);
 				return WorkerOutcome::Failed;
 			},
+		}
+
+		if !self.parent_is_finalized(&info.parent) {
+			log::debug!(
+				target: LOG_TARGET,
+				"Finalized head changed while proposing block #{block_number:?}; discarding",
+			);
+			return WorkerOutcome::Blocked;
+		}
+
+		let primary_known = match self.has_proposal_kind(parent_hash, ProposalKind::Primary) {
+			Ok(known) => known,
+			Err(error) => {
+				log::warn!(target: LOG_TARGET, "Unable to recheck primary proposals: {error}");
+				return WorkerOutcome::Failed;
+			},
+		};
+		let same_kind_known = if kind == ProposalKind::Backup && !primary_known {
+			match self.has_proposal_kind(parent_hash, ProposalKind::Backup) {
+				Ok(known) => known,
+				Err(error) => {
+					log::warn!(target: LOG_TARGET, "Unable to recheck backup proposals: {error}");
+					return WorkerOutcome::Failed;
+				},
+			}
+		} else {
+			false
+		};
+		if primary_known || same_kind_known {
+			log::debug!(
+				target: LOG_TARGET,
+				"A preferred proposal arrived while building {kind:?} block #{block_number:?}; discarding",
+			);
+			return WorkerOutcome::Blocked;
 		}
 
 		let preseal_hash = header.hash();
-		if let Err(error) =
-			self.proposal_locks
-				.check_and_lock(current_set_id, parent_hash, info.view, preseal_hash)
-		{
-			log::warn!(
-				target: LOG_TARGET,
-				"Refusing to sign proposal in view {}: {error}",
-				info.view,
-			);
-			return WorkerOutcome::Failed;
-		}
-
-		let seal = match digests::seal::<_, P>(&preseal_hash, &leader, &self.keystore) {
-			Ok(seal) => seal,
-			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to seal proposal in view {}: {error}", info.view);
-				return WorkerOutcome::Failed;
+		let seal = match kind {
+			ProposalKind::Primary => {
+				if let Err(error) =
+					self.proposal_locks.check_and_lock(parent_hash, block_number, preseal_hash)
+				{
+					log::warn!(
+						target: LOG_TARGET,
+						"Refusing to sign primary proposal #{block_number:?}: {error}",
+					);
+					return WorkerOutcome::Failed;
+				}
+				let Some(leader) =
+					digests::claim_primary::<P, _>(block_number, &authorities, &self.keystore)
+						.await
+				else {
+					log::warn!(target: LOG_TARGET, "Primary key disappeared before sealing #{block_number:?}");
+					return WorkerOutcome::Failed;
+				};
+				match digests::primary_seal::<_, P>(&preseal_hash, &leader, &self.keystore) {
+					Ok(seal) => seal,
+					Err(error) => {
+						log::warn!(target: LOG_TARGET, "Unable to seal primary #{block_number:?}: {error}");
+						return WorkerOutcome::Failed;
+					},
+				}
 			},
+			ProposalKind::Backup => digests::backup_seal::<P::Signature>(),
 		};
 
 		let mut import_params = BlockImportParams::new(BlockOrigin::Own, header);
 		import_params.post_digests.push(seal);
 		import_params.body = Some(body.clone());
-		import_params.state_action = StateAction::from(proposal.storage_changes);
+		import_params.state_action = StateAction::from(storage_changes);
 		let post_header: Block::Header = import_params.post_header();
 
 		log::info!(
 			target: LOG_TARGET,
-			"🔖 Pre-sealed block #{} for view {}. Hash now {:?}, previously {:?}.",
+			"🔖 Built {kind:?} block #{}: {:?}",
 			post_header.number(),
-			info.view,
 			post_header.hash(),
-			preseal_hash,
 		);
 		telemetry!(
 			telemetry;
 			CONSENSUS_INFO;
-			"sdf.pre_sealed_block";
-			"view" => info.view,
+			"sdf.built_block";
+			"kind" => ?kind,
 			"header_num" => ?post_header.number(),
-			"hash_now" => ?post_header.hash(),
-			"hash_previously" => ?preseal_hash,
+			"hash" => ?post_header.hash(),
 		);
 
 		let result = match self.block_import.import_block(import_params).await {
@@ -446,8 +670,7 @@ where
 			Err(error) => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Error importing block built on {parent_hash:?} in view {}: {error}",
-					info.view,
+					"Error importing {kind:?} block built on {parent_hash:?}: {error}",
 				);
 				return WorkerOutcome::Failed;
 			},
@@ -465,23 +688,78 @@ where
 			other => {
 				log::warn!(
 					target: LOG_TARGET,
-					"Locally authored block in view {} was not imported: {other:?}",
-					info.view,
+					"Locally authored {kind:?} block #{block_number:?} was not imported: {other:?}",
 				);
 				WorkerOutcome::Failed
 			},
 		}
 	}
+}
 
-	fn has_candidate(&self, parent: Block::Hash) -> bool {
-		self.candidates.has_candidate(parent)
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::collections::HashMap;
+	use substrate_test_runtime_client::runtime::{Block, H256};
+
+	#[derive(Default)]
+	struct MemoryAuxStore(Mutex<HashMap<Vec<u8>, Vec<u8>>>);
+
+	impl AuxStore for MemoryAuxStore {
+		fn insert_aux<
+			'a,
+			'b: 'a,
+			'c: 'a,
+			I: IntoIterator<Item = &'a (&'c [u8], &'c [u8])>,
+			D: IntoIterator<Item = &'a &'b [u8]>,
+		>(
+			&self,
+			insert: I,
+			delete: D,
+		) -> sp_blockchain::Result<()> {
+			let mut values = self.0.lock();
+			for (key, value) in insert {
+				values.insert(key.to_vec(), value.to_vec());
+			}
+			for key in delete {
+				values.remove(*key);
+			}
+			Ok(())
+		}
+
+		fn get_aux(&self, key: &[u8]) -> sp_blockchain::Result<Option<Vec<u8>>> {
+			Ok(self.0.lock().get(key).cloned())
+		}
 	}
 
-	fn parent_view(&self, parent: &Block::Header) -> Result<u64, ConsensusError> {
-		digests::find_pre_digest::<Block>(parent).map_err(|error| {
-			ConsensusError::ClientImport(format!(
-				"unable to read the finalized parent's SDF view: {error}",
-			))
-		})
+	#[test]
+	fn proposal_lock_is_keyed_by_parent_and_number() {
+		let client = Arc::new(MemoryAuxStore::default());
+		let parent = H256::repeat_byte(1);
+		let other_parent = H256::repeat_byte(4);
+		let first = H256::repeat_byte(2);
+		let conflicting = H256::repeat_byte(3);
+
+		let locks = ProposalLockStore::<Block, _>::new(client.clone());
+		assert_eq!(locks.check_and_lock(parent, 11, first).unwrap(), ProposalLockOutcome::Locked,);
+
+		let after_restart = ProposalLockStore::<Block, _>::new(client);
+		assert_eq!(
+			after_restart.check_and_lock(parent, 11, first).unwrap(),
+			ProposalLockOutcome::AlreadyLocked,
+		);
+		assert!(matches!(
+			after_restart.check_and_lock(parent, 11, conflicting),
+			Err(ProposalLockError::Conflict { locked, attempted })
+				if locked == first && attempted == conflicting
+		));
+		assert_eq!(
+			after_restart.check_and_lock(other_parent, 11, conflicting).unwrap(),
+			ProposalLockOutcome::Locked,
+		);
+		assert_eq!(
+			after_restart.check_and_lock(parent, 12, conflicting).unwrap(),
+			ProposalLockOutcome::Locked,
+		);
 	}
 }

@@ -140,6 +140,37 @@ pub use voting_rule::{
 	VotingRulesBuilder,
 };
 
+/// A policy for delaying votes for selected finality targets.
+///
+/// The predicate is evaluated against the header returned by the select chain. If it returns
+/// `true`, GRANDPA waits for `duration` before selecting the finality target again. This allows
+/// consensus engines built on top of GRANDPA to give preferred blocks a chance to arrive without
+/// coupling GRANDPA to their header format.
+pub struct VotingTargetDelay<Block: BlockT> {
+	duration: Duration,
+	predicate: Arc<dyn Fn(&Block::Header) -> bool + Send + Sync>,
+}
+
+impl<Block: BlockT> VotingTargetDelay<Block> {
+	/// Create a voting-target delay policy.
+	pub fn new(
+		duration: Duration,
+		predicate: impl Fn(&Block::Header) -> bool + Send + Sync + 'static,
+	) -> Self {
+		Self { duration, predicate: Arc::new(predicate) }
+	}
+
+	fn duration_for(&self, header: &Block::Header) -> Option<Duration> {
+		(self.predicate)(header).then_some(self.duration)
+	}
+}
+
+impl<Block: BlockT> Clone for VotingTargetDelay<Block> {
+	fn clone(&self) -> Self {
+		Self { duration: self.duration, predicate: self.predicate.clone() }
+	}
+}
+
 use aux_schema::PersistentData;
 use communication::{Network as NetworkT, NetworkBridge, Syncing as SyncingT};
 use environment::{Environment, VoterSetState};
@@ -220,56 +251,6 @@ impl SharedVoterState {
 impl Clone for SharedVoterState {
 	fn clone(&self) -> Self {
 		SharedVoterState { inner: self.inner.clone() }
-	}
-}
-
-/// The GRANDPA voter set that is ready to process votes for a finalized-chain base.
-///
-/// Consumers coordinating block production with GRANDPA can use this state as a barrier around
-/// authority-set handoffs. A ready base remains valid for its finalized descendants until the
-/// state is cleared because a handoff or pause is being processed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct VoterReadyState<Block: BlockT> {
-	/// The authority set ID used by the running voter.
-	pub set_id: SetId,
-	/// The finalized block at which this voter became ready.
-	pub base_hash: Block::Hash,
-	/// The number of the finalized block at which this voter became ready.
-	pub base_number: NumberFor<Block>,
-}
-
-/// Shared readiness state for the background GRANDPA voter.
-#[derive(Clone)]
-pub struct SharedVoterReady<Block: BlockT> {
-	inner: Arc<RwLock<Option<VoterReadyState<Block>>>>,
-}
-
-impl<Block: BlockT> SharedVoterReady<Block> {
-	fn empty() -> Self {
-		Self { inner: Arc::new(RwLock::new(None)) }
-	}
-
-	/// Return the voter readiness state, or `None` while the voter is paused or rebuilding.
-	pub fn state(&self) -> Option<VoterReadyState<Block>> {
-		self.inner.read().clone()
-	}
-
-	fn note_ready(&self, set_id: SetId, base_hash: Block::Hash, base_number: NumberFor<Block>) {
-		*self.inner.write() = Some(VoterReadyState { set_id, base_hash, base_number });
-	}
-
-	pub(crate) fn clear(&self) {
-		*self.inner.write() = None;
-	}
-
-	fn replace(&self, state: Option<VoterReadyState<Block>>) {
-		*self.inner.write() = state;
-	}
-}
-
-impl<Block: BlockT> Default for SharedVoterReady<Block> {
-	fn default() -> Self {
-		Self::empty()
 	}
 }
 
@@ -508,7 +489,6 @@ pub struct LinkHalf<Block: BlockT, C, SC> {
 	voter_commands_rx: TracingUnboundedReceiver<VoterCommand<Block::Hash, NumberFor<Block>>>,
 	justification_sender: GrandpaJustificationSender<Block>,
 	justification_stream: GrandpaJustificationStream<Block>,
-	voter_ready: SharedVoterReady<Block>,
 	telemetry: Option<TelemetryHandle>,
 }
 
@@ -521,11 +501,6 @@ impl<Block: BlockT, C, SC> LinkHalf<Block, C, SC> {
 	/// Get the receiving end of justification notifications.
 	pub fn justification_stream(&self) -> GrandpaJustificationStream<Block> {
 		self.justification_stream.clone()
-	}
-
-	/// Get the shared readiness state of the background voter.
-	pub fn voter_ready(&self) -> SharedVoterReady<Block> {
-		self.voter_ready.clone()
 	}
 }
 
@@ -648,7 +623,6 @@ where
 		tracing_unbounded("mpsc_grandpa_voter_command", 100_000);
 
 	let (justification_sender, justification_stream) = GrandpaJustificationStream::channel();
-	let voter_ready = SharedVoterReady::empty();
 
 	// create pending change objects with 0 delay for each authority set hard fork.
 	let authority_set_hard_forks = authority_set_hard_forks
@@ -682,7 +656,6 @@ where
 			voter_commands_tx,
 			authority_set_hard_forks,
 			justification_sender.clone(),
-			voter_ready.clone(),
 			telemetry.clone(),
 		),
 		LinkHalf {
@@ -692,7 +665,6 @@ where
 			voter_commands_rx,
 			justification_sender,
 			justification_stream,
-			voter_ready,
 			telemetry,
 		},
 	))
@@ -764,6 +736,8 @@ pub struct GrandpaParams<Block: BlockT, C, N, S, SC, VR> {
 	pub notification_service: Box<dyn NotificationService>,
 	/// A voting rule used to potentially restrict target votes.
 	pub voting_rule: VR,
+	/// An optional policy for delaying and reselecting matching finality targets.
+	pub voting_target_delay: Option<VotingTargetDelay<Block>>,
 	/// The prometheus metrics registry.
 	pub prometheus_registry: Option<prometheus_endpoint::Registry>,
 	/// The voter state is exposed at an RPC endpoint.
@@ -825,6 +799,7 @@ where
 		sync,
 		notification_service,
 		voting_rule,
+		voting_target_delay,
 		prometheus_registry,
 		shared_voter_state,
 		telemetry,
@@ -844,7 +819,6 @@ where
 		voter_commands_rx,
 		justification_sender,
 		justification_stream: _,
-		voter_ready,
 		telemetry: _,
 	} = link;
 
@@ -899,11 +873,11 @@ where
 		network,
 		select_chain,
 		voting_rule,
+		voting_target_delay,
 		persistent_data,
 		voter_commands_rx,
 		prometheus_registry,
 		shared_voter_state,
-		voter_ready,
 		justification_sender,
 		telemetry,
 		offchain_tx_pool_factory,
@@ -944,7 +918,6 @@ struct VoterWork<B, Block: BlockT, C, N: NetworkT<Block>, S: SyncingT<Block>, SC
 		Box<dyn Future<Output = Result<(), CommandOrError<Block::Hash, NumberFor<Block>>>> + Send>,
 	>,
 	shared_voter_state: SharedVoterState,
-	voter_ready: SharedVoterReady<Block>,
 	env: Arc<Environment<B, Block, C, N, S, SC, VR>>,
 	voter_commands_rx: TracingUnboundedReceiver<VoterCommand<Block::Hash, NumberFor<Block>>>,
 	network: NetworkBridge<Block, N, S>,
@@ -971,11 +944,11 @@ where
 		network: NetworkBridge<Block, N, S>,
 		select_chain: SC,
 		voting_rule: VR,
+		voting_target_delay: Option<VotingTargetDelay<Block>>,
 		persistent_data: PersistentData<Block>,
 		voter_commands_rx: TracingUnboundedReceiver<VoterCommand<Block::Hash, NumberFor<Block>>>,
 		prometheus_registry: Option<prometheus_endpoint::Registry>,
 		shared_voter_state: SharedVoterState,
-		voter_ready: SharedVoterReady<Block>,
 		justification_sender: GrandpaJustificationSender<Block>,
 		telemetry: Option<TelemetryHandle>,
 		offchain_tx_pool_factory: OffchainTransactionPoolFactory<Block>,
@@ -994,6 +967,7 @@ where
 			client,
 			select_chain,
 			voting_rule,
+			voting_target_delay,
 			voters: Arc::new(voters),
 			config,
 			network: network.clone(),
@@ -1002,7 +976,6 @@ where
 			voter_set_state: persistent_data.set_state,
 			metrics: metrics.as_ref().map(|m| m.environment.clone()),
 			justification_sender: Some(justification_sender),
-			voter_ready: voter_ready.clone(),
 			telemetry: telemetry.clone(),
 			offchain_tx_pool_factory,
 			_phantom: PhantomData,
@@ -1013,7 +986,6 @@ where
 			// calling `rebuild_voter`.
 			voter: Box::pin(future::pending()),
 			shared_voter_state,
-			voter_ready,
 			env,
 			voter_commands_rx,
 			network,
@@ -1102,16 +1074,8 @@ where
 				}
 
 				self.voter = Box::pin(voter);
-				self.voter_ready.note_ready(
-					self.env.set_id,
-					chain_info.finalized_hash,
-					chain_info.finalized_number,
-				);
 			},
-			VoterSetState::Paused { .. } => {
-				self.voter_ready.clear();
-				self.voter = Box::pin(future::pending());
-			},
+			VoterSetState::Paused { .. } => self.voter = Box::pin(future::pending()),
 		};
 	}
 
@@ -1162,9 +1126,9 @@ where
 					authority_set: self.env.authority_set.clone(),
 					network: self.env.network.clone(),
 					voting_rule: self.env.voting_rule.clone(),
+					voting_target_delay: self.env.voting_target_delay.clone(),
 					metrics: self.env.metrics.clone(),
 					justification_sender: self.env.justification_sender.clone(),
-					voter_ready: self.voter_ready.clone(),
 					telemetry: self.telemetry.clone(),
 					offchain_tx_pool_factory: self.env.offchain_tx_pool_factory.clone(),
 					_phantom: PhantomData,
@@ -1174,7 +1138,6 @@ where
 				Ok(())
 			},
 			VoterCommand::Pause(reason) => {
-				self.voter_ready.clear();
 				info!(target: LOG_TARGET, "Pausing old validator set: {}", reason);
 
 				// not racing because old voter is shut down.

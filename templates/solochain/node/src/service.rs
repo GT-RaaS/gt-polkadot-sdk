@@ -1,18 +1,20 @@
 //! Service and ServiceFactory implementation. Specialized wrapper over substrate service.
 
+use codec::Decode;
 use futures::FutureExt;
-use sc_client_api::{Backend, BlockBackend};
+use sc_client_api::{Backend, BlockBackend, StorageKey, StorageProvider};
 use sc_consensus_grandpa::{GrandpaPruningFilter, SharedVoterState};
 use sc_consensus_sdf::{
-	build_sdf_worker, import_queue, start_view_worker, BuildSdfWorkerParams, CandidateRebuilder,
-	CandidateStore, DeterministicCandidateSelectChain, FinalizedHeadSelectChain,
-	FinalizedParentBlockImport, ImportQueueParams, ProposalLockStore, ViewWorkerParams,
+	build_sdf_worker, import_queue, start_block_worker, BlockWorkerParams, BuildSdfWorkerParams,
+	FinalizedHeadSelectChain, FinalizedParentBlockImport, ImportQueueParams, ProposalLockStore,
+	ProposalSelectChain,
 };
 use sc_service::{error::Error as ServiceError, Configuration, TaskManager, WarpSyncConfig};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use solochain_template_runtime::{self, apis::RuntimeApi, opaque::Block};
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
+use sp_runtime::traits::Block as BlockT;
 use std::{sync::Arc, time::Duration};
 
 pub(crate) type FullClient = sc_service::TFullClient<
@@ -22,14 +24,34 @@ pub(crate) type FullClient = sc_service::TFullClient<
 >;
 type FullBackend = sc_service::TFullBackend<Block>;
 type FullSelectChain = FinalizedHeadSelectChain<Block, FullClient>;
-type GrandpaSelectChain = DeterministicCandidateSelectChain<Block, FullClient>;
+type GrandpaSelectChain = ProposalSelectChain<Block, FullBackend>;
 type GrandpaBlockImport =
 	sc_consensus_grandpa::GrandpaBlockImport<FullBackend, Block, FullClient, GrandpaSelectChain>;
-type SdfBlockImport = FinalizedParentBlockImport<Block, FullClient, GrandpaBlockImport>;
+type SdfBlockImport = FinalizedParentBlockImport<Block, FullBackend, GrandpaBlockImport>;
 
 /// The minimum period of blocks on which justifications will be
 /// imported and generated.
 const GRANDPA_JUSTIFICATION_PERIOD: u32 = 512;
+
+fn sdf_inherent_data_provider(
+	client: &FullClient,
+	parent_hash: <Block as BlockT>::Hash,
+	kind: sc_consensus_sdf::ProposalKind,
+) -> Result<sp_timestamp::InherentDataProvider, Box<dyn std::error::Error + Send + Sync>> {
+	if kind == sc_consensus_sdf::ProposalKind::Primary {
+		return Ok(sp_timestamp::InherentDataProvider::from_system_time());
+	}
+
+	let timestamp_key =
+		[sp_crypto_hashing::twox_128(b"Timestamp"), sp_crypto_hashing::twox_128(b"Now")].concat();
+	let timestamp = client
+		.storage(parent_hash, &StorageKey(timestamp_key))?
+		.map(|encoded| u64::decode(&mut &encoded.0[..]))
+		.transpose()?
+		.unwrap_or_default();
+
+	Ok(sp_timestamp::InherentDataProvider::new(sp_timestamp::Timestamp::new(timestamp)))
+}
 
 pub type Service = sc_service::PartialComponents<
 	FullClient,
@@ -72,12 +94,8 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		telemetry
 	});
 
-	let candidates = CandidateStore::load(client.as_ref())?;
-	candidates.rebuild_from_chain(backend.blockchain(), client.as_ref())?;
-
 	let select_chain = FinalizedHeadSelectChain::new(client.clone());
-	let grandpa_select_chain =
-		DeterministicCandidateSelectChain::new(client.clone(), candidates.clone());
+	let grandpa_select_chain = ProposalSelectChain::new(backend.clone());
 
 	let transaction_pool = Arc::from(
 		sc_transaction_pool::Builder::new(
@@ -98,16 +116,16 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		telemetry.as_ref().map(|x| x.handle()),
 	)?;
 	let block_import =
-		FinalizedParentBlockImport::new(client.clone(), grandpa_block_import.clone(), candidates);
+		FinalizedParentBlockImport::new(backend.clone(), grandpa_block_import.clone());
 
+	let import_inherent_client = client.clone();
 	let import_queue = import_queue::<AuraPair, _, _, _, _, _>(ImportQueueParams {
 		block_import: block_import.clone(),
 		justification_import: Some(Box::new(grandpa_block_import.clone())),
 		client: client.clone(),
-		create_inherent_data_providers: move |_, ()| async move {
-			Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-				sp_timestamp::InherentDataProvider::from_system_time(),
-			)
+		create_inherent_data_providers: move |parent_hash, kind| {
+			let client = import_inherent_client.clone();
+			async move { sdf_inherent_data_provider(client.as_ref(), parent_hash, kind) }
 		},
 		spawner: &task_manager.spawn_essential_handle(),
 		registry: config.prometheus_registry(),
@@ -141,7 +159,6 @@ pub fn new_full<
 		transaction_pool,
 		other: (block_import, grandpa_link, mut telemetry),
 	} = new_partial(&config)?;
-	let voter_ready = grandpa_link.voter_ready();
 
 	let mut net_config = sc_network::config::FullNetworkConfiguration::<
 		Block,
@@ -206,7 +223,6 @@ pub fn new_full<
 	}
 
 	let role = config.role;
-	let force_authoring = config.force_authoring;
 	let name = config.network.node_name.clone();
 	let enable_grandpa = !config.disable_grandpa;
 	let prometheus_registry = config.prometheus_registry().cloned();
@@ -247,41 +263,31 @@ pub fn new_full<
 			telemetry.as_ref().map(|x| x.handle()),
 		);
 
-		let candidates = block_import.candidates().clone();
-		let candidate_rebuilder: CandidateRebuilder = {
-			let candidates = candidates.clone();
-			let client = client.clone();
-			Arc::new(move || {
-				candidates.rebuild_from_chain(sdf_backend.blockchain(), client.as_ref())
-			})
-		};
 		let proposal_locks = Arc::new(ProposalLockStore::new(client.clone()));
-		let worker = build_sdf_worker::<AuraPair, _, _, _, _, _, _, _>(BuildSdfWorkerParams {
+		let authoring_inherent_client = client.clone();
+		let worker = build_sdf_worker::<AuraPair, _, _, _, _, _, _, _, _>(BuildSdfWorkerParams {
 			client: client.clone(),
+			backend: sdf_backend,
 			block_import,
 			proposer_factory,
-			create_inherent_data_providers: move |_, ()| async move {
-				Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-					sp_timestamp::InherentDataProvider::from_system_time(),
-				)
+			create_inherent_data_providers: move |parent_hash, kind| {
+				let client = authoring_inherent_client.clone();
+				async move { sdf_inherent_data_provider(client.as_ref(), parent_hash, kind) }
 			},
-			force_authoring,
 			keystore: keystore_container.keystore(),
 			sync_oracle: sync_service.clone(),
 			justification_sync_link: sync_service.clone(),
-			candidates,
-			candidate_rebuilder,
 			proposal_locks,
-			voter_ready,
 			telemetry: telemetry.as_ref().map(|x| x.handle()),
 		});
-		let sdf = start_view_worker(ViewWorkerParams::new(
+		let sdf = start_block_worker(BlockWorkerParams::new(
 			client.clone(),
 			select_chain,
 			worker,
 			sync_service.clone(),
 			transaction_pool.clone(),
-			Duration::from_millis(solochain_template_runtime::IDLE_TIMEOUT),
+			Duration::from_millis(solochain_template_runtime::EMPTY_BLOCK_DELAY),
+			Duration::from_millis(solochain_template_runtime::BACKUP_DELAY),
 			Duration::from_millis(solochain_template_runtime::PROPOSAL_TIMEOUT),
 		));
 
@@ -323,6 +329,9 @@ pub fn new_full<
 			network,
 			sync: Arc::new(sync_service),
 			notification_service: grandpa_notification_service,
+			voting_target_delay: Some(sc_consensus_sdf::backup_voting_target_delay(
+				Duration::from_millis(solochain_template_runtime::BACKUP_FINALITY_GRACE),
+			)),
 			voting_rule: sc_consensus_sdf::direct_grandpa_voting_rule(),
 			prometheus_registry,
 			shared_voter_state: SharedVoterState::empty(),

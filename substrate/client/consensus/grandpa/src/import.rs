@@ -44,8 +44,8 @@ use crate::{
 	environment,
 	justification::GrandpaJustification,
 	notification::GrandpaJustificationSender,
-	AuthoritySetChanges, ClientForGrandpa, CommandOrError, Error, NewAuthoritySet,
-	SharedVoterReady, VoterCommand, LOG_TARGET,
+	AuthoritySetChanges, ClientForGrandpa, CommandOrError, Error, NewAuthoritySet, VoterCommand,
+	LOG_TARGET,
 };
 
 /// A block-import handler for GRANDPA.
@@ -66,7 +66,6 @@ pub struct GrandpaBlockImport<Backend, Block: BlockT, Client, SC> {
 	authority_set_hard_forks:
 		Mutex<HashMap<Block::Hash, PendingChange<Block::Hash, NumberFor<Block>>>>,
 	justification_sender: GrandpaJustificationSender<Block>,
-	voter_ready: SharedVoterReady<Block>,
 	telemetry: Option<TelemetryHandle>,
 	_phantom: PhantomData<Backend>,
 }
@@ -83,7 +82,6 @@ impl<Backend, Block: BlockT, Client, SC: Clone> Clone
 			send_voter_commands: self.send_voter_commands.clone(),
 			authority_set_hard_forks: Mutex::new(self.authority_set_hard_forks.lock().clone()),
 			justification_sender: self.justification_sender.clone(),
-			voter_ready: self.voter_ready.clone(),
 			telemetry: self.telemetry.clone(),
 			_phantom: PhantomData,
 		}
@@ -514,7 +512,6 @@ where
 				.map_err(|e| ConsensusError::ClientImport(e.to_string()))?;
 				let new_set =
 					NewAuthoritySet { canon_number: number, canon_hash: hash, set_id, authorities };
-				self.voter_ready.clear();
 				let _ = self
 					.send_voter_commands
 					.unbounded_send(VoterCommand::ChangeAuthorities(new_set));
@@ -654,7 +651,6 @@ where
 
 		// Send the pause signal after import but BEFORE sending a `ChangeAuthorities` message.
 		if do_pause {
-			self.voter_ready.clear();
 			let _ = self.send_voter_commands.unbounded_send(VoterCommand::Pause(
 				"Forced change scheduled after inactivity".to_string(),
 			));
@@ -764,7 +760,6 @@ impl<Backend, Block: BlockT, Client, SC> GrandpaBlockImport<Backend, Block, Clie
 		send_voter_commands: TracingUnboundedSender<VoterCommand<Block::Hash, NumberFor<Block>>>,
 		authority_set_hard_forks: Vec<(SetId, PendingChange<Block::Hash, NumberFor<Block>>)>,
 		justification_sender: GrandpaJustificationSender<Block>,
-		voter_ready: SharedVoterReady<Block>,
 		telemetry: Option<TelemetryHandle>,
 	) -> GrandpaBlockImport<Backend, Block, Client, SC> {
 		// check for and apply any forced authority set hard fork that applies
@@ -804,7 +799,6 @@ impl<Backend, Block: BlockT, Client, SC> GrandpaBlockImport<Backend, Block, Clie
 			send_voter_commands,
 			authority_set_hard_forks: Mutex::new(authority_set_hard_forks),
 			justification_sender,
-			voter_ready,
 			telemetry,
 			_phantom: PhantomData,
 		}
@@ -866,7 +860,6 @@ where
 			justification.into(),
 			initial_sync,
 			Some(&self.justification_sender),
-			Some(&self.voter_ready),
 			self.telemetry.clone(),
 		);
 

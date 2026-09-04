@@ -48,7 +48,11 @@ use sp_runtime::{
 	traits::{Block as BlockT, Header as HeaderT},
 	Justifications,
 };
-use std::{collections::HashSet, pin::Pin};
+use std::{
+	collections::HashSet,
+	pin::Pin,
+	sync::atomic::{AtomicUsize, Ordering},
+};
 use substrate_test_runtime_client::{runtime::BlockNumber, BlockBuilderExt};
 use tokio::runtime::Handle;
 
@@ -337,6 +341,7 @@ fn initialize_grandpa(
 			sync,
 			notification_service,
 			voting_rule: (),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(
@@ -496,6 +501,7 @@ async fn finalize_3_voters_1_full_observer() {
 			sync,
 			notification_service,
 			voting_rule: (),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: None,
@@ -595,6 +601,7 @@ async fn transition_3_voters_twice_1_full_observer() {
 			sync,
 			notification_service,
 			voting_rule: (),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: None,
@@ -1120,6 +1127,7 @@ async fn voter_persists_its_votes() {
 			sync,
 			notification_service,
 			voting_rule: VotingRulesBuilder::default().build(),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: None,
@@ -1170,6 +1178,7 @@ async fn voter_persists_its_votes() {
 			sync,
 			notification_service,
 			voting_rule: VotingRulesBuilder::default().build(),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: None,
@@ -1391,6 +1400,7 @@ async fn voter_catches_up_to_latest_round_when_behind() {
 				.take_notification_service(&grandpa_protocol_name::NAME.into())
 				.unwrap(),
 			voting_rule: (),
+			voting_target_delay: None,
 			prometheus_registry: None,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: None,
@@ -1524,9 +1534,9 @@ where
 		voters: Arc::new(authority_set.current_authorities()),
 		network,
 		voting_rule,
+		voting_target_delay: None,
 		metrics: None,
 		justification_sender: None,
-		voter_ready: link.voter_ready.clone(),
 		telemetry: None,
 		_phantom: PhantomData,
 		offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(RejectAllTxPool::default()),
@@ -1680,6 +1690,149 @@ async fn grandpa_environment_respects_voting_rules() {
 			.unwrap()
 			.1,
 		21,
+	);
+}
+
+#[tokio::test]
+async fn grandpa_environment_delays_matching_target_once_and_reselects() {
+	use finality_grandpa::voter::Environment;
+
+	let peers = &[Ed25519Keyring::Alice];
+	let voters = make_ids(peers);
+	let mut net = GrandpaTestNet::new(TestApi::new(voters), 1, 0);
+	let peer = net.peer(0);
+	let network_service = peer.network_service().clone();
+	let sync_service = peer.sync_service().clone();
+	let notification_service =
+		peer.take_notification_service(&grandpa_protocol_name::NAME.into()).unwrap();
+	let link = peer.data.lock().take().unwrap();
+	let client = peer.client().as_client().clone();
+	let select_chain = MockSelectChain::default();
+
+	peer.push_blocks(21, false);
+
+	let initial_target = client
+		.expect_header(client.expect_block_hash_from_id(&BlockId::Number(10)).unwrap())
+		.unwrap();
+	let replacement_target = client
+		.expect_header(client.expect_block_hash_from_id(&BlockId::Number(21)).unwrap())
+		.unwrap();
+	select_chain.set_finality_target(initial_target.hash());
+	select_chain.set_best_chain(replacement_target.clone());
+
+	let predicate_calls = Arc::new(AtomicUsize::new(0));
+	let predicate_calls_inner = predicate_calls.clone();
+	let select_chain_for_predicate = select_chain.clone();
+	let replacement_hash = replacement_target.hash();
+	let mut env = test_environment_with_select_chain(
+		&link,
+		None,
+		network_service,
+		sync_service,
+		notification_service,
+		select_chain.clone(),
+		(),
+	);
+	env.voting_target_delay = Some(VotingTargetDelay::new(Duration::from_millis(50), move |_| {
+		predicate_calls_inner.fetch_add(1, Ordering::SeqCst);
+		select_chain_for_predicate.set_finality_target(replacement_hash);
+		true
+	}));
+
+	let started = std::time::Instant::now();
+	let result = env.best_chain_containing(peer.client().info().finalized_hash).await;
+
+	assert_eq!(result.unwrap().unwrap(), (replacement_target.hash(), 21));
+	assert!(started.elapsed() >= Duration::from_millis(50));
+	assert_eq!(predicate_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn grandpa_environment_only_delays_matching_non_base_targets() {
+	use finality_grandpa::voter::Environment;
+
+	let peers = &[Ed25519Keyring::Alice];
+	let voters = make_ids(peers);
+	let mut net = GrandpaTestNet::new(TestApi::new(voters), 1, 0);
+	let peer = net.peer(0);
+	let network_service = peer.network_service().clone();
+	let sync_service = peer.sync_service().clone();
+	let notification_service =
+		peer.take_notification_service(&grandpa_protocol_name::NAME.into()).unwrap();
+	let link = peer.data.lock().take().unwrap();
+	let client = peer.client().as_client().clone();
+	let select_chain = MockSelectChain::default();
+
+	peer.push_blocks(1, false);
+
+	let block_one = client
+		.expect_header(client.expect_block_hash_from_id(&BlockId::Number(1)).unwrap())
+		.unwrap();
+	select_chain.set_finality_target(block_one.hash());
+	select_chain.set_best_chain(block_one.clone());
+
+	let predicate_calls = Arc::new(AtomicUsize::new(0));
+	let predicate_calls_inner = predicate_calls.clone();
+	let mut env = test_environment_with_select_chain(
+		&link,
+		None,
+		network_service,
+		sync_service,
+		notification_service,
+		select_chain.clone(),
+		(),
+	);
+	env.voting_target_delay = Some(VotingTargetDelay::new(Duration::from_secs(10), move |_| {
+		predicate_calls_inner.fetch_add(1, Ordering::SeqCst);
+		false
+	}));
+
+	let result = match future::select(
+		env.best_chain_containing(peer.client().info().finalized_hash),
+		Delay::new(Duration::from_secs(1)),
+	)
+	.await
+	{
+		future::Either::Left((result, _)) => result,
+		future::Either::Right(_) => panic!("a non-matching target must not be delayed"),
+	};
+	assert_eq!(result.unwrap().unwrap(), (block_one.hash(), 1));
+	assert_eq!(predicate_calls.load(Ordering::SeqCst), 1);
+
+	let base = client
+		.expect_header(client.expect_block_hash_from_id(&BlockId::Number(0)).unwrap())
+		.unwrap();
+	select_chain.set_finality_target(base.hash());
+	select_chain.set_best_chain(base.clone());
+
+	let predicate_calls = Arc::new(AtomicUsize::new(0));
+	let predicate_calls_inner = predicate_calls.clone();
+	env.voting_target_delay = Some(VotingTargetDelay::new(Duration::from_secs(10), move |_| {
+		predicate_calls_inner.fetch_add(1, Ordering::SeqCst);
+		true
+	}));
+
+	let result = match future::select(
+		env.best_chain_containing(peer.client().info().finalized_hash),
+		Delay::new(Duration::from_secs(1)),
+	)
+	.await
+	{
+		future::Either::Left((result, _)) => result,
+		future::Either::Right(_) => panic!("the round base must not be delayed"),
+	};
+	assert_eq!(result.unwrap().unwrap(), (base.hash(), 0));
+	assert_eq!(predicate_calls.load(Ordering::SeqCst), 0);
+
+	select_chain.set_finality_target(block_one.hash());
+	select_chain.set_best_chain(block_one.clone());
+	env.voting_target_delay = None;
+	assert_eq!(
+		env.best_chain_containing(peer.client().info().finalized_hash)
+			.await
+			.unwrap()
+			.unwrap(),
+		(block_one.hash(), 1),
 	);
 }
 

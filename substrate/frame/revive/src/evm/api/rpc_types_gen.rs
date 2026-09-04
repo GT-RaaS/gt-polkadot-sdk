@@ -267,8 +267,8 @@ impl<'a> serde::Deserialize<'a> for BlockNumberOrTagOrHash {
 			BlockNumberOrTagOrHashWithAlias::NestedBlockNumber { block_number: val } => {
 				BlockNumberOrTagOrHash::BlockNumber(val)
 			},
-			BlockNumberOrTagOrHashWithAlias::BlockHash(val) |
-			BlockNumberOrTagOrHashWithAlias::NestedBlockHash { block_hash: val } => {
+			BlockNumberOrTagOrHashWithAlias::BlockHash(val)
+			| BlockNumberOrTagOrHashWithAlias::NestedBlockHash { block_hash: val } => {
 				BlockNumberOrTagOrHash::BlockHash(val)
 			},
 		})
@@ -1233,9 +1233,9 @@ impl LogsSubscriptionFilter {
 	/// Checks if a certain log matches this filter.
 	pub fn matches(&self, log: &Log) -> bool {
 		// Check the emitter address. If it doesn't match, then we return.
-		if let Some(ref address_filter) = self.addresses &&
-			!address_filter.contains(&log.address) &&
-			!address_filter.is_empty()
+		if let Some(ref address_filter) = self.addresses
+			&& !address_filter.contains(&log.address)
+			&& !address_filter.is_empty()
 		{
 			return false;
 		}

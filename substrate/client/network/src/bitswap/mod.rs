@@ -73,9 +73,9 @@ pub const RAW_CODEC: u64 = 0x55;
 /// Check if a CID is supported by the bitswap protocol — CIDv1, 32-byte digest, with a
 /// supported multihash code (Blake2b-256, SHA2-256, or Keccak-256).
 pub fn is_cid_supported(cid: &Cid) -> bool {
-	cid.version() != CidVersion::V0 &&
-		cid.hash().size() == 32 &&
-		is_supported_multihash_code(cid.hash().code())
+	cid.version() != CidVersion::V0
+		&& cid.hash().size() == 32
+		&& is_supported_multihash_code(cid.hash().code())
 }
 
 /// Return `true` if `code` is a supported multihash code.

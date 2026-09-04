@@ -77,24 +77,31 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 };
 
 mod block_times {
-	/// This determines the average expected block time that we are targeting. Blocks will be
-	/// produced at a minimum duration defined by `SLOT_DURATION`. `SLOT_DURATION` is picked up by
-	/// `pallet_timestamp` which is in turn picked up by `pallet_aura` to implement `fn
-	/// slot_duration()`.
-	///
-	/// Change this to adjust the block time.
-	pub const MILLI_SECS_PER_BLOCK: u64 = 6000;
+	/// How long the selected SDF leader waits for a ready transaction before producing an empty
+	/// primary block.
+	pub const EMPTY_BLOCK_DELAY: u64 = 100;
 
-	// NOTE: Currently it is not possible to change the slot duration after the chain has started.
-	// Attempting to do so will brick block production.
-	pub const SLOT_DURATION: u64 = MILLI_SECS_PER_BLOCK;
+	/// Time reserved for constructing a proposal after authoring is triggered.
+	pub const PROPOSAL_TIMEOUT: u64 = EMPTY_BLOCK_DELAY * 2 / 3;
+
+	/// How long a non-leader authority waits before producing the deterministic backup block.
+	///
+	/// The extra proposal window after the leader's own deadline gives its primary block time to
+	/// propagate before an honest node falls back.
+	pub const BACKUP_DELAY: u64 = EMPTY_BLOCK_DELAY + PROPOSAL_TIMEOUT * 2;
+
+	/// Additional time after the Backup authoring deadline before GRANDPA may vote for a Backup.
+	///
+	/// Both deadlines use the instant at which the finalized parent was first observed. This extra
+	/// window lets later GRANDPA rounds keep voting for their safe base while waiting for a Primary.
+	pub const BACKUP_FINALITY_GRACE: u64 = PROPOSAL_TIMEOUT;
 }
 pub use block_times::*;
 
-// Time is measured by number of blocks.
-pub const MINUTES: BlockNumber = 60_000 / (MILLI_SECS_PER_BLOCK as BlockNumber);
-pub const HOURS: BlockNumber = MINUTES * 60;
-pub const DAYS: BlockNumber = HOURS * 24;
+// // Time is measured by number of blocks.
+// pub const MINUTES: BlockNumber = 60_000 / (MILLI_SECS_PER_BLOCK as BlockNumber);
+// pub const HOURS: BlockNumber = MINUTES * 60;
+// pub const DAYS: BlockNumber = HOURS * 24;
 
 pub const BLOCK_HASH_COUNT: BlockNumber = 2400;
 

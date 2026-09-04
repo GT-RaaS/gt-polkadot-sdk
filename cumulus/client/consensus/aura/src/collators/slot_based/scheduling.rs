@@ -218,8 +218,8 @@ impl<RelayClient: RelayChainInterface + 'static> SchedulingInfo<RelayClient> {
 		// v3: walk back to the first finished slot
 		let mut scheduling_parent_data = best_relay_header_data;
 		let mut scheduling_parent_slot = best_relay_slot;
-		while scheduling_parent_slot >=
-			get_current_relay_slot(Duration::ZERO, self.relay_slot_duration)
+		while scheduling_parent_slot
+			>= get_current_relay_slot(Duration::ZERO, self.relay_slot_duration)
 		{
 			// The scheduling parent should be part of the same session as the best
 			// relay block.

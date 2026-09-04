@@ -352,9 +352,9 @@ where
 		&self,
 		mut params: sc_consensus::BlockImportParams<Block>,
 	) -> Result<sc_consensus::ImportResult, Self::Error> {
-		if !(params.origin == BlockOrigin::Own ||
-			params.with_state() ||
-			params.state_action.skip_execution_checks())
+		if !(params.origin == BlockOrigin::Own
+			|| params.with_state()
+			|| params.state_action.skip_execution_checks())
 		{
 			self.execute_block_and_collect_storage_proof(&mut params)?;
 		}

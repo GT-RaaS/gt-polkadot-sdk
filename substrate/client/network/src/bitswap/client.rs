@@ -333,10 +333,10 @@ fn log_presences(presences: Vec<BlockPresence>, wanted: &HashSet<Cid>, peer: Pee
 
 /// Check that a decoded prefix matches a CID's version, codec, and multihash metadata.
 fn prefix_matches_cid(prefix: &Prefix, cid: &Cid) -> bool {
-	prefix.version == cid.version() &&
-		prefix.codec == cid.codec() &&
-		prefix.mh_type == cid.hash().code() &&
-		prefix.mh_len == cid.hash().size()
+	prefix.version == cid.version()
+		&& prefix.codec == cid.codec()
+		&& prefix.mh_type == cid.hash().code()
+		&& prefix.mh_len == cid.hash().size()
 }
 
 /// Reconstruct a CID from a block's prefix bytes and payload data.

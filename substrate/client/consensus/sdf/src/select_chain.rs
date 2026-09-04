@@ -3,7 +3,7 @@
 // Copyright (C) GTLab
 // SPDX-License-Identifier: GPL-3.0-or-later WITH Classpath-exception-2.0
 
-//! Select-chain implementations for authoring and GRANDPA.
+//! GRANDPA proposal selection for SDF.
 
 use std::{ops::Add, sync::Arc};
 
@@ -70,52 +70,6 @@ where
 	NumberFor<Block>: Add<Output = NumberFor<Block>> + One,
 {
 	Ok(direct_proposals::<Block, _>(chain, parent_hash)?.into_iter().next())
-}
-
-/// A select chain that exposes only the current finalized head to block authors.
-pub struct FinalizedHeadSelectChain<Block: BlockT, Client> {
-	client: Arc<Client>,
-	_marker: std::marker::PhantomData<Block>,
-}
-
-impl<Block: BlockT, Client> Clone for FinalizedHeadSelectChain<Block, Client> {
-	fn clone(&self) -> Self {
-		Self { client: self.client.clone(), _marker: Default::default() }
-	}
-}
-
-impl<Block: BlockT, Client> FinalizedHeadSelectChain<Block, Client> {
-	/// Create a finalized-head authoring select chain.
-	pub fn new(client: Arc<Client>) -> Self {
-		Self { client, _marker: Default::default() }
-	}
-}
-
-#[async_trait::async_trait]
-impl<Block, Client> SelectChain<Block> for FinalizedHeadSelectChain<Block, Client>
-where
-	Block: BlockT,
-	Client: HeaderBackend<Block>,
-{
-	async fn leaves(&self) -> Result<Vec<Block::Hash>, ConsensusError> {
-		Ok(vec![self.client.info().finalized_hash])
-	}
-
-	async fn best_chain(&self) -> Result<Block::Header, ConsensusError> {
-		let hash = self.client.info().finalized_hash;
-		self.client
-			.header(hash)
-			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
-			.ok_or(ConsensusError::ChainLookup(format!("missing finalized header {hash:?}")))
-	}
-
-	async fn finality_target(
-		&self,
-		base_hash: Block::Hash,
-		_maybe_max_number: Option<NumberFor<Block>>,
-	) -> Result<Block::Hash, ConsensusError> {
-		Ok(base_hash)
-	}
 }
 
 /// GRANDPA select chain for a finalized head and its deterministically ranked direct proposals.

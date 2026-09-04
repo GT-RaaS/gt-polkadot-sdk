@@ -31,7 +31,7 @@ SDF header 通过 `ProposalKind` 区分两种 proposal：
 | 类型 | 产生方式 | 验证规则 | 优先级 |
 | --- | --- | --- | --- |
 | `Primary` | `authorities[(block_number - 1) % N]` 对该高度正常构块 | 必须由对应 leader 签名 | 高 |
-| `Backup` | 非 leader authority 延迟构造确定性空块 | 固定无签名 seal，语义 author 为全零地址 | 低 |
+| `Backup` | 非 leader authority 延迟构造确定性空块 | 无 authority author，使用固定无签名 seal | 低 |
 
 Backup 只包含 runtime 生成的 inherents，不包含普通交易。它的 timestamp 固定复用
 `parent_timestamp`，所以所有节点针对同一个 parent 会得到相同的 Backup header、body 和 hash。
@@ -46,19 +46,19 @@ hash 作为确定性 tie-break。优先级直接来自 `ProposalKind`，不存�
 ```mermaid
 flowchart TD
     TX["Transaction Pool"] --> BW["Block Scheduler"]
-    FH["FinalizedHeadSelectChain"] --> BW
+    DB["Client / Backend"] -. "finalized head" .-> BW
     BW --> W["SDF Worker"]
 
     W --> BI["FinalizedParentBlockImport"]
     NB["Network Block"] --> V["SdfVerifier"]
     V --> BI
     BI --> GB["GrandpaBlockImport"]
-    GB --> DB["Client / Backend"]
+    GB --> DB
 
 	DB --> PS["ProposalSelectChain"]
 	PS --> GV["GRANDPA Voter"]
 	GV --> DB
-	DB -. "import / finality notification" .-> BW
+	DB -. "finality notification" .-> BW
 ```
 
 Backend 是已导入 proposal 的唯一事实来源。SDF 不维护额外的内存或 aux-db proposal
@@ -69,11 +69,11 @@ head 的直接 children。
 
 | 模块 | 作用 |
 | --- | --- |
-| [`block_worker.rs`](client/consensus/sdf/src/block_worker.rs) | 调度下一个 block number；监听交易、区块导入和 finality，并触发 Primary 或 Backup |
+| [`block_worker.rs`](client/consensus/sdf/src/block_worker.rs) | 调度下一个 block number；监听交易和 finality，并触发 Primary 或 Backup |
 | [`worker.rs`](client/consensus/sdf/src/worker.rs) | 查询 block-number leader，执行 finalized-parent 门禁、构块、持久化本地签名锁并导入 |
 | [`digests.rs`](client/consensus/sdf/src/digests.rs) | 定义 `ProposalKind`、SDF pre-runtime digest、Primary 签名和固定 Backup seal |
 | [`import_queue.rs`](client/consensus/sdf/src/import_queue.rs) | 验证 leader、签名、Backup 确定性和 runtime inherents |
-| [`select_chain.rs`](client/consensus/sdf/src/select_chain.rs) | authoring 只选择 finalized head；GRANDPA 按 `ProposalKind` 选择直接子块 |
+| [`select_chain.rs`](client/consensus/sdf/src/select_chain.rs) | GRANDPA 按 `ProposalKind` 选择 finalized head 的直接子块 |
 | [`block_import.rs`](client/consensus/sdf/src/block_import.rs) | 限制 live import 只能推进 finalized head 的下一高度，并设置 fork choice |
 | [`lib.rs`](client/consensus/sdf/src/lib.rs) | 对外导出 SDF 组件和 GRANDPA direct voting rule |
 
@@ -125,24 +125,30 @@ Live import 分为三种情况：
 Initial sync、warp sync、gap sync 和 state import 继续使用 Substrate 的历史同步路径。
 
 GRANDPA 的 select chain 每次直接从 backend 读取 finalized head 的 children，先选 Primary，
-再选 Backup。若首次选出的 target 是 Backup，voter 会等待一次 `BACKUP_FINALITY_GRACE`，然后
-重新选择 target；等待期间到达的 Primary 因优先级更高而会取代 Backup。该等待只执行一次，
-所以 Primary 缺席时 Backup 仍能继续 finalized。如果 GRANDPA 当前 round 已经以某个 sibling
-为 base，则不能在同一 round 跳到另一个 sibling，因为 finality target 必须是 base 的后代。
+再选 Backup。SDF scheduler 和 GRANDPA 共享 finalized parent 首次被本地观察到的单调时钟；
+Backup authoring deadline 为 `observed_at + BACKUP_DELAY`，Backup voting deadline 为
+`observed_at + BACKUP_DELAY + BACKUP_FINALITY_GRACE`。
+
+SDF voting rule 会在每个 GRANDPA round 选择 target 时检查该 deadline：Primary 直接作为
+target；Backup 未到 deadline 时把本轮投票限制到安全的 round base；Backup 到达 deadline 后
+才允许成为投票 target。本轮已经投给 base 后到达的 Primary 会在下一 round 重新选择，不会在
+同一 round 二次 prevote。deadline 不会因 round 推进而重新计时。如果 GRANDPA 当前 round 已经
+以某个 Backup 为 base，则不能跳到它的 sibling Primary，因为 finality target 必须是 base 的
+后代。
 
 ## 7. Solochain 配置
 
 [`node/src/service.rs`](../templates/solochain/node/src/service.rs) 负责装配 SDF import queue、
-worker、两套 select chain 和 GRANDPA。
+worker、GRANDPA proposal select chain 和 GRANDPA。
 
 | 配置 | 当前值 | 含义 |
 | --- | --- | --- |
-| `EMPTY_BLOCK_DELAY` | `500ms` | Primary 没有 ready transaction 时的等待时间 |
-| `PROPOSAL_TIMEOUT` | `333ms` | 单次构块的最大预算 |
-| `BACKUP_DELAY` | `1166ms` | 非 leader authority 产生 Backup 前的等待时间 |
-| `BACKUP_FINALITY_GRACE` | `1166ms` | GRANDPA 首次选中 Backup 后等待 Primary 的时间；包含 Primary 窗口和传播预算 |
+| `EMPTY_BLOCK_DELAY` | `100ms` | Primary 没有 ready transaction 时的等待时间 |
+| `PROPOSAL_TIMEOUT` | `66ms` | 单次构块的最大预算 |
+| `BACKUP_DELAY` | `232ms` | 从共同起点到非 leader authority 可以产生 Backup 的时间 |
+| `BACKUP_FINALITY_GRACE` | `66ms` | Backup authoring deadline 后额外等待迟到 Primary 的时间；投票 deadline 为 `298ms` |
 | `Timestamp::MinimumPeriod` | `0` | 允许 Backup 复用 parent timestamp |
-| GRANDPA `gossip_duration` | `10ms` | 模板当前使用的投票 gossip 参数 |
+| GRANDPA `gossip_duration` | `5ms` | 模板当前使用的投票 gossip 参数 |
 
 ## 8. 边界
 

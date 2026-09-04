@@ -849,7 +849,6 @@ where
 				shared_voter_state,
 				telemetry: telemetry.as_ref().map(|x| x.handle()),
 				notification_service: grandpa_notification_service,
-				voting_target_delay: None,
 				offchain_tx_pool_factory: OffchainTransactionPoolFactory::new(
 					transaction_pool.clone(),
 				),

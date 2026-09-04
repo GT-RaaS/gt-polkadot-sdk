@@ -58,7 +58,7 @@ use crate::{
 	until_imported::UntilVoteTargetImported,
 	voting_rule::VotingRule as VotingRuleT,
 	ClientForGrandpa, CommandOrError, Commit, Config, Error, NewAuthoritySet, Precommit, Prevote,
-	PrimaryPropose, SignedMessage, VoterCommand, VotingTargetDelay, LOG_TARGET,
+	PrimaryPropose, SignedMessage, VoterCommand, LOG_TARGET,
 };
 
 type HistoricalVotes<Block> = finality_grandpa::HistoricalVotes<
@@ -440,7 +440,6 @@ pub(crate) struct Environment<
 	pub(crate) set_id: SetId,
 	pub(crate) voter_set_state: SharedVoterSetState<Block>,
 	pub(crate) voting_rule: VR,
-	pub(crate) voting_target_delay: Option<VotingTargetDelay<Block>>,
 	pub(crate) metrics: Option<Metrics>,
 	pub(crate) justification_sender: Option<GrandpaJustificationSender<Block>>,
 	pub(crate) telemetry: Option<TelemetryHandle>,
@@ -705,7 +704,6 @@ where
 		let authority_set = self.authority_set.clone();
 		let select_chain = self.select_chain.clone();
 		let voting_rule = self.voting_rule.clone();
-		let voting_target_delay = self.voting_target_delay.clone();
 		let set_id = self.set_id;
 
 		Box::pin(async move {
@@ -717,17 +715,9 @@ where
 				return Ok(None);
 			}
 
-			best_chain_containing(
-				block,
-				client,
-				authority_set,
-				set_id,
-				select_chain,
-				voting_rule,
-				voting_target_delay,
-			)
-			.await
-			.map_err(|e| e.into())
+			best_chain_containing(block, client, authority_set, select_chain, voting_rule)
+				.await
+				.map_err(|e| e.into())
 		})
 	}
 
@@ -1197,10 +1187,8 @@ async fn best_chain_containing<Block, Backend, Client, SelectChain, VotingRule>(
 	block: Block::Hash,
 	client: Arc<Client>,
 	authority_set: SharedAuthoritySet<Block::Hash, NumberFor<Block>>,
-	expected_set_id: SetId,
 	select_chain: SelectChain,
 	voting_rule: VotingRule,
-	voting_target_delay: Option<VotingTargetDelay<Block>>,
 ) -> Result<Option<(Block::Hash, NumberFor<Block>)>, Error>
 where
 	Backend: BackendT<Block>,
@@ -1226,7 +1214,7 @@ where
 	// once blocks are finalized that make that transition irrelevant or activate it, we will
 	// proceed onwards. most of the time there will be no pending transition.  the limit, if any, is
 	// guaranteed to be higher than or equal to the given base number.
-	let mut limit = authority_set.current_limit(*base_header.number());
+	let limit = authority_set.current_limit(*base_header.number());
 	debug!(
 		target: LOG_TARGET,
 		"Finding best chain containing block {:?} with number limit {:?}", block, limit
@@ -1253,48 +1241,6 @@ where
 			base_header.clone()
 		},
 	};
-
-	let delay = voting_target_delay
-		.as_ref()
-		.filter(|_| target_header.hash() != base_header.hash())
-		.filter(|_| limit.map_or(true, |limit| limit >= *target_header.number()))
-		.and_then(|delay| delay.duration_for(&target_header));
-
-	if let Some(duration) = delay {
-		debug!(
-			target: LOG_TARGET,
-			"Delaying vote for finality target #{} ({}) by {:?}",
-			target_header.number(),
-			target_header.hash(),
-			duration,
-		);
-
-		Delay::new(duration).await;
-
-		// An authority-set transition can be finalized while waiting. The voter for the old set must
-		// not select a target after the shared authority set has moved on.
-		if expected_set_id != authority_set.set_id() {
-			return Ok(None);
-		}
-
-		// Both the transition limit and the select-chain result can change while waiting.
-		limit = authority_set.current_limit(*base_header.number());
-		target_header = match select_chain.finality_target(block, None).await {
-			Ok(target_hash) => client
-				.header(target_hash)?
-				.expect("Header known to exist after `finality_target` call; qed"),
-			Err(err) => {
-				debug!(
-					target: LOG_TARGET,
-					"Encountered error finding best chain containing {:?}: couldn't find target block: {}",
-					block,
-					err,
-				);
-
-				base_header.clone()
-			},
-		};
-	}
 
 	// NOTE: this is purposefully done after `finality_target` to prevent a case
 	// where in-between these two requests there is a block import and

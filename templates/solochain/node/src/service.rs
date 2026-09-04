@@ -6,13 +6,14 @@ use sc_client_api::{Backend, BlockBackend, StorageKey, StorageProvider};
 use sc_consensus_grandpa::{GrandpaPruningFilter, SharedVoterState};
 use sc_consensus_sdf::{
 	build_sdf_worker, import_queue, start_block_worker, BlockWorkerParams, BuildSdfWorkerParams,
-	FinalizedHeadSelectChain, FinalizedParentBlockImport, ImportQueueParams, ProposalLockStore,
-	ProposalSelectChain,
+	FinalizedParentBlockImport, ImportQueueParams, ProposalLockStore, ProposalSelectChain,
+	SharedFinalizedParentClock,
 };
 use sc_service::{error::Error as ServiceError, Configuration, TaskManager, WarpSyncConfig};
 use sc_telemetry::{Telemetry, TelemetryWorker};
 use sc_transaction_pool_api::OffchainTransactionPoolFactory;
 use solochain_template_runtime::{self, apis::RuntimeApi, opaque::Block};
+use sp_blockchain::HeaderBackend;
 use sp_consensus_aura::sr25519::AuthorityPair as AuraPair;
 use sp_runtime::traits::Block as BlockT;
 use std::{sync::Arc, time::Duration};
@@ -23,7 +24,6 @@ pub(crate) type FullClient = sc_service::TFullClient<
 	sc_executor::WasmExecutor<sp_io::SubstrateHostFunctions>,
 >;
 type FullBackend = sc_service::TFullBackend<Block>;
-type FullSelectChain = FinalizedHeadSelectChain<Block, FullClient>;
 type GrandpaSelectChain = ProposalSelectChain<Block, FullBackend>;
 type GrandpaBlockImport =
 	sc_consensus_grandpa::GrandpaBlockImport<FullBackend, Block, FullClient, GrandpaSelectChain>;
@@ -56,7 +56,7 @@ fn sdf_inherent_data_provider(
 pub type Service = sc_service::PartialComponents<
 	FullClient,
 	FullBackend,
-	FullSelectChain,
+	(),
 	sc_consensus::DefaultImportQueue<Block>,
 	sc_transaction_pool::TransactionPoolHandle<Block, FullClient>,
 	(
@@ -94,7 +94,6 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		telemetry
 	});
 
-	let select_chain = FinalizedHeadSelectChain::new(client.clone());
 	let grandpa_select_chain = ProposalSelectChain::new(backend.clone());
 
 	let transaction_pool = Arc::from(
@@ -137,7 +136,7 @@ pub fn new_partial(config: &Configuration) -> Result<Service, ServiceError> {
 		task_manager,
 		import_queue,
 		keystore_container,
-		select_chain,
+		select_chain: (),
 		transaction_pool,
 		other: (block_import, grandpa_link, telemetry),
 	})
@@ -155,7 +154,7 @@ pub fn new_full<
 		mut task_manager,
 		import_queue,
 		keystore_container,
-		select_chain,
+		select_chain: _,
 		transaction_pool,
 		other: (block_import, grandpa_link, mut telemetry),
 	} = new_partial(&config)?;
@@ -237,6 +236,7 @@ pub fn new_full<
 		})
 	};
 	let sdf_backend = backend.clone();
+	let finalized_parent_clock = SharedFinalizedParentClock::new(client.info().finalized_hash);
 
 	let _rpc_handlers = sc_service::spawn_tasks(sc_service::SpawnTasksParams {
 		network: Arc::new(network.clone()),
@@ -282,10 +282,10 @@ pub fn new_full<
 		});
 		let sdf = start_block_worker(BlockWorkerParams::new(
 			client.clone(),
-			select_chain,
 			worker,
 			sync_service.clone(),
 			transaction_pool.clone(),
+			finalized_parent_clock.clone(),
 			Duration::from_millis(solochain_template_runtime::EMPTY_BLOCK_DELAY),
 			Duration::from_millis(solochain_template_runtime::BACKUP_DELAY),
 			Duration::from_millis(solochain_template_runtime::PROPOSAL_TIMEOUT),
@@ -307,7 +307,7 @@ pub fn new_full<
 
 		let grandpa_config = sc_consensus_grandpa::Config {
 			// FIXME #1578 make this available through chainspec
-			gossip_duration: Duration::from_millis(10),
+			gossip_duration: Duration::from_millis(5),
 			justification_generation_period: GRANDPA_JUSTIFICATION_PERIOD,
 			name: Some(name),
 			observer_enabled: false,
@@ -329,10 +329,11 @@ pub fn new_full<
 			network,
 			sync: Arc::new(sync_service),
 			notification_service: grandpa_notification_service,
-			voting_target_delay: Some(sc_consensus_sdf::backup_voting_target_delay(
+			voting_rule: sc_consensus_sdf::direct_grandpa_voting_rule(
+				finalized_parent_clock,
+				Duration::from_millis(solochain_template_runtime::BACKUP_DELAY),
 				Duration::from_millis(solochain_template_runtime::BACKUP_FINALITY_GRACE),
-			)),
-			voting_rule: sc_consensus_sdf::direct_grandpa_voting_rule(),
+			),
 			prometheus_registry,
 			shared_voter_state: SharedVoterState::empty(),
 			telemetry: telemetry.as_ref().map(|x| x.handle()),

@@ -79,7 +79,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 mod block_times {
 	/// How long the selected SDF leader waits for a ready transaction before producing an empty
 	/// primary block.
-	pub const EMPTY_BLOCK_DELAY: u64 = 500;
+	pub const EMPTY_BLOCK_DELAY: u64 = 100;
 
 	/// Time reserved for constructing a proposal after authoring is triggered.
 	pub const PROPOSAL_TIMEOUT: u64 = EMPTY_BLOCK_DELAY * 2 / 3;
@@ -90,12 +90,11 @@ mod block_times {
 	/// propagate before an honest node falls back.
 	pub const BACKUP_DELAY: u64 = EMPTY_BLOCK_DELAY + PROPOSAL_TIMEOUT * 2;
 
-	/// How long GRANDPA waits before voting for a Backup target.
+	/// Additional time after the Backup authoring deadline before GRANDPA may vote for a Backup.
 	///
-	/// This covers the Primary empty-block and construction window, plus one proposal-time
-	/// propagation budget. Keep this independent from `BACKUP_DELAY`: authoring fallback and
-	/// finality voting are separate policies even though their current values are equal.
-	pub const BACKUP_FINALITY_GRACE: u64 = EMPTY_BLOCK_DELAY + PROPOSAL_TIMEOUT + PROPOSAL_TIMEOUT;
+	/// Both deadlines use the instant at which the finalized parent was first observed. This extra
+	/// window lets later GRANDPA rounds keep voting for their safe base while waiting for a Primary.
+	pub const BACKUP_FINALITY_GRACE: u64 = PROPOSAL_TIMEOUT;
 }
 pub use block_times::*;
 

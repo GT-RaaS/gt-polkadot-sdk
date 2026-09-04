@@ -229,7 +229,7 @@ where
 
 		match state {
 			LiveImportState::WaitForParent => {
-				return Err(FinalizedParentImportError::<Block, Inner::Error>::UnfinalizedParent {
+				Err(FinalizedParentImportError::<Block, Inner::Error>::UnfinalizedParent {
 					hash,
 					parent_hash,
 				}
@@ -247,7 +247,7 @@ where
 					);
 				}
 				block.fork_choice = Some(ForkChoiceStrategy::Custom(false));
-				return self.inner.import_block(block).await.map_err(Into::into);
+				self.inner.import_block(block).await.map_err(Into::into)
 			},
 			LiveImportState::DirectChild => {
 				let kind = find_pre_digest::<Block>(&block.header).map_err(|error| {

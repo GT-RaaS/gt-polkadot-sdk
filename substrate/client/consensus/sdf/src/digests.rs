@@ -32,8 +32,7 @@ pub enum ProposalKind {
 	Primary,
 	/// A deterministic, inherent-only fallback proposal.
 	///
-	/// Backup proposals are permissionless and have the semantic author `0`; that synthetic author
-	/// is not a member of the authority set.
+	/// Backup proposals are permissionless and have no authority author or signature.
 	Backup,
 }
 
@@ -44,16 +43,6 @@ pub enum SdfSeal<Signature> {
 	Primary(Signature),
 	/// The fixed marker for a permissionless backup proposal.
 	Backup,
-}
-
-/// Return the synthetic all-zero authority identity assigned to backup proposals.
-///
-/// The returned identity is only metadata describing an unsigned proposal. It must never be added
-/// to the runtime authority set or used as a signing key.
-pub fn backup_authority<A: ByteArray>() -> A {
-	let bytes = vec![0_u8; A::LEN];
-	A::from_slice(&bytes)
-		.expect("the all-zero buffer has exactly the length required by the byte-array type; qed")
 }
 
 /// Fetch the Aura-compatible authority identities stored by the runtime.
@@ -371,11 +360,7 @@ mod tests {
 	}
 
 	#[test]
-	fn backup_author_is_zero_but_not_an_authority() {
-		let author = backup_authority::<sr25519::Public>();
-		let author_bytes: &[u8] = author.as_ref();
-		assert_eq!(author_bytes, &[0_u8; 32]);
-
+	fn backup_still_requires_a_non_empty_authority_set() {
 		let error =
 			check_header_and_seal::<Block, sr25519::Pair>(backup_header(7), &[]).unwrap_err();
 		assert_eq!(error, SealVerificationError::EmptyAuthoritySet);

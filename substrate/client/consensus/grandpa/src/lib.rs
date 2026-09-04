@@ -140,37 +140,6 @@ pub use voting_rule::{
 	VotingRulesBuilder,
 };
 
-/// A policy for delaying votes for selected finality targets.
-///
-/// The predicate is evaluated against the header returned by the select chain. If it returns
-/// `true`, GRANDPA waits for `duration` before selecting the finality target again. This allows
-/// consensus engines built on top of GRANDPA to give preferred blocks a chance to arrive without
-/// coupling GRANDPA to their header format.
-pub struct VotingTargetDelay<Block: BlockT> {
-	duration: Duration,
-	predicate: Arc<dyn Fn(&Block::Header) -> bool + Send + Sync>,
-}
-
-impl<Block: BlockT> VotingTargetDelay<Block> {
-	/// Create a voting-target delay policy.
-	pub fn new(
-		duration: Duration,
-		predicate: impl Fn(&Block::Header) -> bool + Send + Sync + 'static,
-	) -> Self {
-		Self { duration, predicate: Arc::new(predicate) }
-	}
-
-	fn duration_for(&self, header: &Block::Header) -> Option<Duration> {
-		(self.predicate)(header).then_some(self.duration)
-	}
-}
-
-impl<Block: BlockT> Clone for VotingTargetDelay<Block> {
-	fn clone(&self) -> Self {
-		Self { duration: self.duration, predicate: self.predicate.clone() }
-	}
-}
-
 use aux_schema::PersistentData;
 use communication::{Network as NetworkT, NetworkBridge, Syncing as SyncingT};
 use environment::{Environment, VoterSetState};
@@ -736,8 +705,6 @@ pub struct GrandpaParams<Block: BlockT, C, N, S, SC, VR> {
 	pub notification_service: Box<dyn NotificationService>,
 	/// A voting rule used to potentially restrict target votes.
 	pub voting_rule: VR,
-	/// An optional policy for delaying and reselecting matching finality targets.
-	pub voting_target_delay: Option<VotingTargetDelay<Block>>,
 	/// The prometheus metrics registry.
 	pub prometheus_registry: Option<prometheus_endpoint::Registry>,
 	/// The voter state is exposed at an RPC endpoint.
@@ -799,7 +766,6 @@ where
 		sync,
 		notification_service,
 		voting_rule,
-		voting_target_delay,
 		prometheus_registry,
 		shared_voter_state,
 		telemetry,
@@ -873,7 +839,6 @@ where
 		network,
 		select_chain,
 		voting_rule,
-		voting_target_delay,
 		persistent_data,
 		voter_commands_rx,
 		prometheus_registry,
@@ -944,7 +909,6 @@ where
 		network: NetworkBridge<Block, N, S>,
 		select_chain: SC,
 		voting_rule: VR,
-		voting_target_delay: Option<VotingTargetDelay<Block>>,
 		persistent_data: PersistentData<Block>,
 		voter_commands_rx: TracingUnboundedReceiver<VoterCommand<Block::Hash, NumberFor<Block>>>,
 		prometheus_registry: Option<prometheus_endpoint::Registry>,
@@ -967,7 +931,6 @@ where
 			client,
 			select_chain,
 			voting_rule,
-			voting_target_delay,
 			voters: Arc::new(voters),
 			config,
 			network: network.clone(),
@@ -1126,7 +1089,6 @@ where
 					authority_set: self.env.authority_set.clone(),
 					network: self.env.network.clone(),
 					voting_rule: self.env.voting_rule.clone(),
-					voting_target_delay: self.env.voting_target_delay.clone(),
 					metrics: self.env.metrics.clone(),
 					justification_sender: self.env.justification_sender.clone(),
 					telemetry: self.telemetry.clone(),

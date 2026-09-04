@@ -124,10 +124,14 @@ where
 	}
 }
 
-fn has_proposal_kind<Block, Chain>(
+fn imported_proposal_blocks(local_kind: ProposalKind, imported_kind: ProposalKind) -> bool {
+	imported_kind == ProposalKind::Primary || local_kind == ProposalKind::Backup
+}
+
+fn has_blocking_proposal_in_chain<Block, Chain>(
 	chain: &Chain,
 	parent_hash: Block::Hash,
-	kind: ProposalKind,
+	local_kind: ProposalKind,
 ) -> sp_blockchain::Result<bool>
 where
 	Block: BlockT,
@@ -150,7 +154,7 @@ where
 				"failed to read SDF proposal {hash:?}: {error:?}",
 			))
 		})?;
-		if proposal_kind == kind {
+		if imported_proposal_blocks(local_kind, proposal_kind) {
 			return Ok(true);
 		}
 	}
@@ -309,6 +313,14 @@ where
 	CIDP::InherentDataProviders: InherentDataProvider + Send,
 	NumberFor<Block>: Add<Output = NumberFor<Block>> + One + Ord + TryInto<u64>,
 {
+	fn best_chain(&self) -> Result<Block::Header, ConsensusError> {
+		let hash = self.client.info().finalized_hash;
+		self.client
+			.header(hash)
+			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))?
+			.ok_or(ConsensusError::ChainLookup(format!("missing finalized header {hash:?}")))
+	}
+
 	fn local_proposal_kind(
 		&self,
 		parent: &Block::Header,
@@ -338,12 +350,12 @@ where
 			.then_some(ProposalKind::Backup))
 	}
 
-	fn has_proposal_kind(
+	fn has_blocking_proposal(
 		&self,
 		parent_hash: Block::Hash,
 		kind: ProposalKind,
 	) -> Result<bool, ConsensusError> {
-		has_proposal_kind::<Block, _>(self.backend.blockchain(), parent_hash, kind)
+		has_blocking_proposal_in_chain::<Block, _>(self.backend.blockchain(), parent_hash, kind)
 			.map_err(|error| ConsensusError::ChainLookup(error.to_string()))
 	}
 
@@ -400,20 +412,10 @@ where
 			return WorkerOutcome::Blocked;
 		}
 
-		let already_known = match self.has_proposal_kind(parent_hash, ProposalKind::Primary) {
-			Ok(true) => true,
-			Ok(false) if kind == ProposalKind::Backup => {
-				match self.has_proposal_kind(parent_hash, ProposalKind::Backup) {
-					Ok(known) => known,
-					Err(error) => {
-						log::warn!(target: LOG_TARGET, "Unable to inspect backup proposals: {error}");
-						return WorkerOutcome::Failed;
-					},
-				}
-			},
-			Ok(false) => false,
+		let already_known = match self.has_blocking_proposal(parent_hash, kind) {
+			Ok(known) => known,
 			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to inspect primary proposals: {error}");
+				log::warn!(target: LOG_TARGET, "Unable to inspect imported proposals: {error}");
 				return WorkerOutcome::Failed;
 			},
 		};
@@ -563,13 +565,14 @@ where
 			return WorkerOutcome::Failed;
 		}
 		match digests::find_pre_digest::<Block>(&header) {
-			Ok(header_kind) if header_kind == kind => {},
 			Ok(header_kind) => {
-				log::warn!(
-					target: LOG_TARGET,
-					"Builder returned {header_kind:?} while authoring {kind:?} block #{block_number:?}",
-				);
-				return WorkerOutcome::Failed;
+				if header_kind != kind {
+					log::warn!(
+						target: LOG_TARGET,
+						"Builder returned {header_kind:?} while authoring {kind:?} block #{block_number:?}",
+					);
+					return WorkerOutcome::Failed;
+				}
 			},
 			Err(error) => {
 				log::warn!(
@@ -588,25 +591,14 @@ where
 			return WorkerOutcome::Blocked;
 		}
 
-		let primary_known = match self.has_proposal_kind(parent_hash, ProposalKind::Primary) {
+		let blocking_proposal_known = match self.has_blocking_proposal(parent_hash, kind) {
 			Ok(known) => known,
 			Err(error) => {
-				log::warn!(target: LOG_TARGET, "Unable to recheck primary proposals: {error}");
+				log::warn!(target: LOG_TARGET, "Unable to recheck imported proposals: {error}");
 				return WorkerOutcome::Failed;
 			},
 		};
-		let same_kind_known = if kind == ProposalKind::Backup && !primary_known {
-			match self.has_proposal_kind(parent_hash, ProposalKind::Backup) {
-				Ok(known) => known,
-				Err(error) => {
-					log::warn!(target: LOG_TARGET, "Unable to recheck backup proposals: {error}");
-					return WorkerOutcome::Failed;
-				},
-			}
-		} else {
-			false
-		};
-		if primary_known || same_kind_known {
+		if blocking_proposal_known {
 			log::debug!(
 				target: LOG_TARGET,
 				"A preferred proposal arrived while building {kind:?} block #{block_number:?}; discarding",
@@ -761,5 +753,13 @@ mod tests {
 			after_restart.check_and_lock(parent, 12, conflicting).unwrap(),
 			ProposalLockOutcome::Locked,
 		);
+	}
+
+	#[test]
+	fn imported_proposal_priority_blocks_only_equal_or_lower_priority_authors() {
+		assert!(imported_proposal_blocks(ProposalKind::Primary, ProposalKind::Primary));
+		assert!(!imported_proposal_blocks(ProposalKind::Primary, ProposalKind::Backup));
+		assert!(imported_proposal_blocks(ProposalKind::Backup, ProposalKind::Primary));
+		assert!(imported_proposal_blocks(ProposalKind::Backup, ProposalKind::Backup));
 	}
 }

@@ -75,7 +75,8 @@ head 的直接 children。
 | [`import_queue.rs`](client/consensus/sdf/src/import_queue.rs) | 验证 leader、签名、Backup 确定性和 runtime inherents |
 | [`select_chain.rs`](client/consensus/sdf/src/select_chain.rs) | GRANDPA 按 `ProposalKind` 选择 finalized head 的直接子块 |
 | [`block_import.rs`](client/consensus/sdf/src/block_import.rs) | 限制 live import 只能推进 finalized head 的下一高度，并设置 fork choice |
-| [`lib.rs`](client/consensus/sdf/src/lib.rs) | 对外导出 SDF 组件和 GRANDPA direct voting rule |
+| [`voting_rule.rs`](client/consensus/sdf/src/voting_rule.rs) | 延迟 GRANDPA 对 Backup 的投票，为 Primary 的传播和导入预留时间 |
+| [`lib.rs`](client/consensus/sdf/src/lib.rs) | 声明模块并对外导出 SDF 组件 |
 
 Runtime 中没有 SDF pallet。`pallet-aura` 仅保存 authority list，SDF 只调用
 `AuraApi::authorities`；Aura slot duration、Aura worker 和 Aura digest 都不参与 SDF 调度。

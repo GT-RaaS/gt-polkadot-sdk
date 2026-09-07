@@ -79,7 +79,7 @@ pub const VERSION: RuntimeVersion = RuntimeVersion {
 mod block_times {
 	/// How long the selected SDF leader waits for a ready transaction before producing an empty
 	/// primary block.
-	pub const EMPTY_BLOCK_DELAY: u64 = 100;
+	pub const EMPTY_BLOCK_DELAY: u64 = 500;
 
 	/// Time reserved for constructing a proposal after authoring is triggered.
 	pub const PROPOSAL_TIMEOUT: u64 = EMPTY_BLOCK_DELAY * 2 / 3;

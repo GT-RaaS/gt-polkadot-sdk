@@ -329,7 +329,7 @@ pub fn new_full<
 			network,
 			sync: Arc::new(sync_service),
 			notification_service: grandpa_notification_service,
-			voting_rule: sc_consensus_sdf::direct_grandpa_voting_rule(
+			voting_rule: sc_consensus_sdf::create_voting_rule(
 				finalized_parent_clock,
 				Duration::from_millis(solochain_template_runtime::BACKUP_DELAY),
 				Duration::from_millis(solochain_template_runtime::BACKUP_FINALITY_GRACE),

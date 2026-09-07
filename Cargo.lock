@@ -21490,6 +21490,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "sc-consensus-sdf"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "futures-timer",
+ "log",
+ "parity-scale-codec",
+ "parking_lot 0.12.3",
+ "sc-block-builder",
+ "sc-client-api 47.0.0",
+ "sc-consensus",
+ "sc-consensus-grandpa",
+ "sc-telemetry 33.0.0",
+ "sc-transaction-pool-api 46.0.0",
+ "sp-api 43.0.0",
+ "sp-application-crypto 48.0.0",
+ "sp-block-builder",
+ "sp-blockchain 46.0.0",
+ "sp-consensus 0.49.0",
+ "sp-consensus-aura",
+ "sp-core 43.0.0",
+ "sp-inherents 43.0.0",
+ "sp-keystore 0.49.0",
+ "sp-runtime 48.0.0",
+ "substrate-prometheus-endpoint 0.17.0",
+ "substrate-test-runtime-client",
+ "thiserror 1.0.65",
+]
+
+[[package]]
 name = "sc-consensus-slots"
 version = "0.57.0"
 dependencies = [
@@ -24444,12 +24475,13 @@ dependencies = [
  "jsonrpsee",
  "pallet-transaction-payment",
  "pallet-transaction-payment-rpc",
+ "parity-scale-codec",
  "sc-basic-authorship",
  "sc-cli",
  "sc-client-api 47.0.0",
  "sc-consensus",
- "sc-consensus-aura",
  "sc-consensus-grandpa",
+ "sc-consensus-sdf",
  "sc-executor 0.50.0",
  "sc-network 0.58.0",
  "sc-offchain",
@@ -24463,6 +24495,7 @@ dependencies = [
  "sp-blockchain 46.0.0",
  "sp-consensus-aura",
  "sp-core 43.0.0",
+ "sp-crypto-hashing 0.1.0",
  "sp-genesis-builder 0.24.0",
  "sp-inherents 43.0.0",
  "sp-io 48.0.0",

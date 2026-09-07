@@ -211,8 +211,8 @@ impl From<ClientError> for ErrorObjectOwned {
 		match err {
 			ClientError::SubxtError(subxt::Error::Rpc(subxt::error::RpcError::ClientError(
 				subxt::ext::subxt_rpcs::Error::User(err),
-			))) |
-			ClientError::RpcError(subxt::ext::subxt_rpcs::Error::User(err)) => {
+			)))
+			| ClientError::RpcError(subxt::ext::subxt_rpcs::Error::User(err)) => {
 				ErrorObjectOwned::owned::<Vec<u8>>(err.code, err.message, None)
 			},
 			ClientError::TransactError(EthTransactError::Data(data)) => {
@@ -451,9 +451,9 @@ impl Client {
 	/// Advance the sync_state head label if safe to do so.
 	/// Requires: archive mode, historic backfill complete, and no pending gap fills.
 	async fn advance_sync_head(&self, block_number: SubstrateBlockNumber, hash: H256) {
-		if !self.is_archive ||
-			!self.backfill_complete.load(Ordering::Acquire) ||
-			self.subscription_gap_queue.has_pending()
+		if !self.is_archive
+			|| !self.backfill_complete.load(Ordering::Acquire)
+			|| self.subscription_gap_queue.has_pending()
 		{
 			return;
 		}

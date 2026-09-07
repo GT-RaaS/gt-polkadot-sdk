@@ -45,3 +45,5 @@ target.noindex/
 rustc-ice-*
 /.claude/settings.local.json
 *.local.md
+data/
+solochain-data/

@@ -1183,8 +1183,8 @@ pub mod pallet {
 				&ExecConfig::new_substrate_tx(),
 			);
 
-			if let Ok(return_value) = &output.result &&
-				return_value.did_revert()
+			if let Ok(return_value) = &output.result
+				&& return_value.did_revert()
 			{
 				output.result = Err(<Error<T>>::ContractReverted.into());
 			}
@@ -1227,8 +1227,8 @@ pub mod pallet {
 				salt,
 				&ExecConfig::new_substrate_tx(),
 			);
-			if let Ok(retval) = &output.result &&
-				retval.result.did_revert()
+			if let Ok(retval) = &output.result
+				&& retval.result.did_revert()
 			{
 				output.result = Err(<Error<T>>::ContractReverted.into());
 			}
@@ -1295,8 +1295,8 @@ pub mod pallet {
 				salt,
 				&ExecConfig::new_substrate_tx(),
 			);
-			if let Ok(retval) = &output.result &&
-				retval.result.did_revert()
+			if let Ok(retval) = &output.result
+				&& retval.result.did_revert()
 			{
 				output.result = Err(<Error<T>>::ContractReverted.into());
 			}
@@ -2008,8 +2008,8 @@ impl<T: Config> Pallet<T> {
 					(gas_limit2, dry_run_result2)
 				}
 			},
-			[(gas_limit, Ok(dry_run_result)), (_, Err(_))] |
-			[(_, Err(_)), (gas_limit, Ok(dry_run_result))] => (gas_limit, dry_run_result),
+			[(gas_limit, Ok(dry_run_result)), (_, Err(_))]
+			| [(_, Err(_)), (gas_limit, Ok(dry_run_result))] => (gas_limit, dry_run_result),
 			[(_, Err(err)), (_, Err(..))] => return Err(err),
 		};
 		log::trace!(
@@ -2834,8 +2834,8 @@ impl<T: Config> Pallet<T> {
 		else {
 			return Ok(());
 		};
-		if exec::is_precompile::<T, ContractBlob<T>>(&address) ||
-			<AccountInfo<T>>::is_contract(&address)
+		if exec::is_precompile::<T, ContractBlob<T>>(&address)
+			|| <AccountInfo<T>>::is_contract(&address)
 		{
 			log::debug!(
 				target: crate::LOG_TARGET,

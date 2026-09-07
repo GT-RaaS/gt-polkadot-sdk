@@ -177,8 +177,8 @@ where
 	}
 
 	fn is_mapped(account_id: &T::AccountId) -> bool {
-		Self::is_eth_derived(account_id) ||
-			<OriginalAccount<T>>::contains_key(Self::to_address(account_id))
+		Self::is_eth_derived(account_id)
+			|| <OriginalAccount<T>>::contains_key(Self::to_address(account_id))
 	}
 
 	/// This is a stateless check that just compares the last 12 bytes. Please note that it is
@@ -288,9 +288,9 @@ pub struct AutoMapper<T>(PhantomData<T>);
 
 impl<T: Config> OnNewAccount<T::AccountId> for AutoMapper<T> {
 	fn on_new_account(who: &T::AccountId) {
-		if T::AutoMap::get() &&
-			!T::AddressMapper::is_eth_derived(who) &&
-			let Err(err) = T::AddressMapper::map_no_deposit_unchecked(who)
+		if T::AutoMap::get()
+			&& !T::AddressMapper::is_eth_derived(who)
+			&& let Err(err) = T::AddressMapper::map_no_deposit_unchecked(who)
 		{
 			log::warn!(
 				target: crate::LOG_TARGET,
@@ -302,9 +302,9 @@ impl<T: Config> OnNewAccount<T::AccountId> for AutoMapper<T> {
 
 impl<T: Config> OnKilledAccount<T::AccountId> for AutoMapper<T> {
 	fn on_killed_account(who: &T::AccountId) {
-		if T::AutoMap::get() &&
-			!T::AddressMapper::is_eth_derived(who) &&
-			let Err(err) = T::AddressMapper::unmap(who)
+		if T::AutoMap::get()
+			&& !T::AddressMapper::is_eth_derived(who)
+			&& let Err(err) = T::AddressMapper::unmap(who)
 		{
 			log::warn!(
 				target: crate::LOG_TARGET,

@@ -338,9 +338,9 @@ impl OverheadCmd {
 		&self,
 		chain_spec: &Option<Box<dyn ChainSpec>>,
 	) -> std::result::Result<(), (ErrorKind, String)> {
-		if chain_spec.is_none() &&
-			self.params.runtime.is_none() &&
-			self.shared_params.chain.is_none()
+		if chain_spec.is_none()
+			&& self.params.runtime.is_none()
+			&& self.shared_params.chain.is_none()
 		{
 			return Err((
 				ErrorKind::MissingRequiredArgument,

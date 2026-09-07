@@ -385,8 +385,8 @@ fn select_best_response_per_cid(responses: Vec<ResponseType>) -> HashMap<Cid, Re
 				e.insert(resp);
 			},
 			std::collections::hash_map::Entry::Occupied(mut e) => {
-				if matches!(resp, ResponseType::Block { .. }) &&
-					matches!(*e.get(), ResponseType::Presence { .. })
+				if matches!(resp, ResponseType::Block { .. })
+					&& matches!(*e.get(), ResponseType::Presence { .. })
 				{
 					e.insert(resp);
 				}

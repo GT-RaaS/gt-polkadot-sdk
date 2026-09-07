@@ -1,0 +1,11 @@
+{
+  "name": "solochain-scripts",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "transfer-loop": "node transfer-loop.mjs"
+  },
+  "dependencies": {
+    "@polkadot/api": "^16.5.6"
+  }
+}
